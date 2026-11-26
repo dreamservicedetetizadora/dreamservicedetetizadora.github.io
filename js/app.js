@@ -449,8 +449,9 @@ function registrarServiceWorker() {
     setInterval(() => reg.update().catch(() => {}), 30 * 60 * 1000);
   }).catch(e => console.warn('Service worker não registrado:', e));
   let recarregando = false;
+  const jaTinhaVersao = !!navigator.serviceWorker.controller; // na 1ª visita não precisa recarregar
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (recarregando) return;
+    if (recarregando || !jaTinhaVersao) return;
     recarregando = true;
     location.reload();
   });
