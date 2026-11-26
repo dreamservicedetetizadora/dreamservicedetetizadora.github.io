@@ -1,0 +1,488 @@
+// Aplicativo do técnico — Dream Service.
+// Regra principal: NUNCA perder um registro. Tudo que o técnico faz vai primeiro para a fila
+// guardada no celular (IndexedDB) e só sai da fila quando o servidor confirmar o recebimento.
+import { chamarApi, ErroRede } from './api.js';
+import * as db from './db.js';
+
+const VERSAO_APP = '0.2.0';
+const FUSO = 'America/Sao_Paulo';
+const INTERVALO_SINC_MS = 60 * 1000;
+const RECARREGAR_LISTA_MS = 5 * 60 * 1000;
+
+const estado = {
+  sessao: null,        // { token, expira_em, usuario }
+  servicos: null,      // { hoje, gerado_em, baixado_em, servicos: [...] }
+  fila: [],
+  tela: { nome: 'carregando' },
+  sincronizando: false,
+  ultimaFalhaRede: '',
+  aviso: ''
+};
+
+const $app = document.getElementById('app');
+
+// ---------------------------------------------------------------------------
+// Utilidades de texto e data
+
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const hojeAparelho = () => new Intl.DateTimeFormat('en-CA', { timeZone: FUSO }).format(new Date());
+const fmtData = s => (s && /^\d{4}-\d{2}-\d{2}$/.test(s)) ? s.split('-').reverse().join('/') : (s || '');
+const fmtHora = iso => iso ? new Intl.DateTimeFormat('pt-BR', { timeZone: FUSO, hour: '2-digit', minute: '2-digit' }).format(new Date(iso)) : '';
+const fmtDataHora = iso => iso ? new Intl.DateTimeFormat('pt-BR', { timeZone: FUSO, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(iso)) : '';
+function diaSemana(s) {
+  const d = new Date(s + 'T12:00:00Z');
+  const nome = new Intl.DateTimeFormat('pt-BR', { weekday: 'long', timeZone: 'UTC' }).format(d);
+  return nome.charAt(0).toUpperCase() + nome.slice(1);
+}
+const NOME_STATUS = { agendada: 'Agendada', em_andamento: 'Em andamento', visita_concluida: 'Visita concluída', cancelada: 'Cancelada' };
+
+function enderecoTexto(l = {}) {
+  const linha1 = [l.endereco, l.numero].filter(Boolean).join(', ');
+  const partes = [linha1, l.complemento, l.bairro, [l.municipio, l.uf].filter(Boolean).join('/')].filter(Boolean);
+  return partes.join(' — ');
+}
+function linkMapa(l = {}) {
+  const q = (l.latitude && l.longitude)
+    ? `${l.latitude},${l.longitude}`
+    : [[l.endereco, l.numero].filter(Boolean).join(', '), l.bairro, l.municipio, l.uf, l.cep].filter(Boolean).join(', ');
+  return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q);
+}
+const linkTelefone = t => 'tel:' + String(t || '').replace(/[^\d+]/g, '');
+
+let timerToast = null;
+function avisar(msg, ms = 4000) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(timerToast);
+  timerToast = setTimeout(() => { t.hidden = true; }, ms);
+}
+
+// ---------------------------------------------------------------------------
+// Fila de envio
+
+const minhaFila = () => estado.fila.filter(i => estado.sessao && i.usuario_id === estado.sessao.usuario.id);
+const pendentes = () => minhaFila().filter(i => i.situacao === 'pendente');
+const comErro = () => minhaFila().filter(i => i.situacao === 'erro');
+
+async function recarregarFila() {
+  estado.fila = (await db.filaListar()).sort((a, b) => a.id - b.id);
+}
+
+async function enfileirar(acao, dados, descricao) {
+  await db.filaAdicionar({ usuario_id: estado.sessao.usuario.id, acao, dados, descricao });
+  await recarregarFila();
+}
+
+/** OS com os registros ainda não enviados aplicados por cima (o técnico vê o que fez, mesmo offline). */
+function osComPendencias(os) {
+  const r = { ...os, pendente: {} };
+  for (const item of minhaFila()) {
+    if (item.acao !== 'os.registrar_presenca' || item.dados.os_id !== os.id) continue;
+    const campo = item.dados.tipo + '_em';
+    if (!r[campo]) {
+      r[campo] = item.dados.em;
+      r.pendente[item.dados.tipo] = item.situacao; // 'pendente' ou 'erro'
+      if (item.dados.tipo === 'chegada' && r.status === 'agendada') r.status = 'em_andamento';
+      if (item.dados.tipo === 'saida') r.status = 'visita_concluida';
+    }
+  }
+  return r;
+}
+
+// ---------------------------------------------------------------------------
+// Sincronização
+
+function sessaoExpirou() {
+  estado.sessao = { ...estado.sessao, token: '' };
+  db.kvGravar('sessao', estado.sessao);
+  telaLogin('Sua sessão expirou. Entre de novo com usuário e PIN. Os registros que ainda não foram enviados continuam guardados no celular.');
+}
+
+async function enviarFila() {
+  for (const item of pendentes()) {
+    let r;
+    try {
+      r = await chamarApi(item.acao, item.dados, estado.sessao.token);
+    } catch (e) {
+      if (e instanceof ErroRede) { estado.ultimaFalhaRede = e.message; return false; }
+      throw e;
+    }
+    if (r.ok) {
+      await db.filaRemover(item.id);
+      aplicarRespostaPresenca(item, r.dados);
+      continue;
+    }
+    const codigo = r.erro && r.erro.codigo;
+    if (codigo === 'NAO_AUTENTICADO') { sessaoExpirou(); return false; }
+    if (codigo === 'OCUPADO' || codigo === 'ERRO_INTERNO') { estado.ultimaFalhaRede = r.erro.mensagem; return false; }
+    // Recusado pelo servidor (ex.: OS cancelada). Fica marcado para o técnico ver; não some sozinho.
+    await db.filaAtualizar({ ...item, situacao: 'erro', erro: r.erro ? r.erro.mensagem : 'Recusado pelo servidor' });
+  }
+  return true;
+}
+
+function aplicarRespostaPresenca(item, dados) {
+  if (item.acao !== 'os.registrar_presenca' || !estado.servicos) return;
+  const os = estado.servicos.servicos.find(s => s.id === item.dados.os_id);
+  if (os && dados) Object.assign(os, { status: dados.status, chegada_em: dados.chegada_em, saida_em: dados.saida_em });
+  db.kvGravar('servicos', estado.servicos);
+}
+
+async function baixarServicos() {
+  let r;
+  try {
+    r = await chamarApi('os.meus_servicos', {}, estado.sessao.token);
+  } catch (e) {
+    if (e instanceof ErroRede) { estado.ultimaFalhaRede = e.message; return; }
+    throw e;
+  }
+  if (!r.ok) {
+    if (r.erro.codigo === 'NAO_AUTENTICADO') return sessaoExpirou();
+    estado.ultimaFalhaRede = r.erro.mensagem;
+    return;
+  }
+  estado.servicos = { ...r.dados, baixado_em: new Date().toISOString() };
+  await db.kvGravar('servicos', estado.servicos);
+  estado.ultimaFalhaRede = '';
+}
+
+async function sincronizar({ forcarLista = false } = {}) {
+  if (estado.sincronizando || !estado.sessao || !estado.sessao.token) return;
+  estado.sincronizando = true;
+  redesenhar();
+  try {
+    await recarregarFila();
+    const filaOk = await enviarFila();
+    await recarregarFila();
+    if (!estado.sessao.token) return; // sessão expirou no meio
+    const velha = !estado.servicos || Date.now() - new Date(estado.servicos.baixado_em || 0).getTime() > RECARREGAR_LISTA_MS
+      || estado.servicos.hoje !== hojeAparelho();
+    if (filaOk && (forcarLista || velha)) await baixarServicos();
+  } catch (e) {
+    console.error(e);
+    estado.ultimaFalhaRede = 'Erro inesperado: ' + e.message;
+  } finally {
+    estado.sincronizando = false;
+    redesenhar();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cheguei / Saí
+
+function pegarLocalizacao() {
+  return new Promise(resolve => {
+    if (!('geolocation' in navigator)) return resolve(null);
+    navigator.geolocation.getCurrentPosition(
+      p => resolve({ latitude: p.coords.latitude, longitude: p.coords.longitude, precisao_m: p.coords.accuracy }),
+      () => resolve(null),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+    );
+  });
+}
+
+async function registrarPresenca(osId, tipo, botao) {
+  const os = estado.servicos.servicos.find(s => s.id === osId);
+  const nome = os ? os.cliente.nome : '';
+  const pergunta = tipo === 'chegada' ? `Confirmar CHEGADA em:\n${nome}?` : `Confirmar SAÍDA de:\n${nome}?`;
+  if (!confirm(pergunta)) return;
+
+  const em = new Date().toISOString(); // a hora vale do toque no botão, não do envio
+  botao.disabled = true;
+  botao.textContent = 'Pegando a localização…';
+  const loc = await pegarLocalizacao();
+  await enfileirar('os.registrar_presenca', {
+    os_id: osId, tipo, em,
+    latitude: loc ? loc.latitude : '', longitude: loc ? loc.longitude : '', precisao_m: loc ? Math.round(loc.precisao_m) : ''
+  }, `${tipo === 'chegada' ? 'Chegada' : 'Saída'} — ${nome}`);
+
+  avisar(`${tipo === 'chegada' ? 'Chegada' : 'Saída'} registrada às ${fmtHora(em)}${loc ? '' : ' (sem localização)'}.`);
+  redesenhar();
+  sincronizar();
+}
+
+// ---------------------------------------------------------------------------
+// Telas
+
+function redesenhar() {
+  if (estado.tela.nome === 'lista') telaLista();
+  else if (estado.tela.nome === 'os') telaOs(estado.tela.osId);
+}
+
+function telaLogin(mensagem = '') {
+  estado.tela = { nome: 'login' };
+  const ultimoUsuario = (estado.sessao && estado.sessao.usuario && estado.sessao.usuario.usuario) || '';
+  $app.innerHTML = `
+    <section class="login">
+      <div class="marca">
+        <img src="icones/icone-192.png" alt="">
+        <h1>Dream Service</h1>
+        <p>Aplicativo do técnico</p>
+      </div>
+      ${mensagem ? `<div class="erro" role="alert">${esc(mensagem)}</div>` : ''}
+      <form id="form-login" novalidate>
+        <label class="campo"><span>Usuário</span>
+          <input name="usuario" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required value="${esc(ultimoUsuario)}">
+        </label>
+        <label class="campo"><span>PIN (6 números)</span>
+          <input name="pin" class="pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="current-password" required>
+        </label>
+        <button class="btn btn-gigante" type="submit">Entrar</button>
+      </form>
+      <p class="dica">Para entrar é preciso internet. Depois, o aplicativo funciona sem sinal.</p>
+      <p class="rodape">Versão ${VERSAO_APP}</p>
+    </section>`;
+  const form = document.getElementById('form-login');
+  form.usuario.value ? form.pin.focus() : form.usuario.focus();
+  form.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const usuario = form.usuario.value.trim();
+    const pin = form.pin.value.trim();
+    if (!usuario || !/^\d{6}$/.test(pin)) return telaLogin('Informe o usuário e o PIN de 6 números.');
+    const botao = form.querySelector('button');
+    botao.disabled = true; botao.textContent = 'Entrando…';
+    let r;
+    try {
+      r = await chamarApi('login', { usuario, pin, dispositivo: descricaoAparelho() });
+    } catch (e) {
+      return telaLogin(e instanceof ErroRede ? 'Sem internet. Conecte-se para entrar.' : 'Erro: ' + e.message);
+    }
+    if (!r.ok) return telaLogin(r.erro.mensagem);
+    const trocouUsuario = estado.sessao && estado.sessao.usuario && estado.sessao.usuario.id !== r.dados.usuario.id;
+    estado.sessao = r.dados;
+    await db.kvGravar('sessao', estado.sessao);
+    if (trocouUsuario) { estado.servicos = null; await db.kvApagar('servicos'); }
+    estado.tela = { nome: 'lista' };
+    telaLista();
+    sincronizar({ forcarLista: true });
+  });
+}
+
+function descricaoAparelho() {
+  const ua = navigator.userAgent;
+  const so = /Android [\d.]+/.exec(ua)?.[0] || (/iPhone OS [\d_]+/.exec(ua)?.[0] || '').replace(/_/g, '.') || 'navegador';
+  return `App técnico ${VERSAO_APP} — ${so}`;
+}
+
+function barraSinc() {
+  const qtd = pendentes().length, erros = comErro().length;
+  const online = navigator.onLine;
+  let classe = 'ok', titulo = 'Tudo enviado', detalhe = '';
+  if (erros) { classe = 'erro'; titulo = `${erros} registro(s) com problema`; detalhe = 'Abra a OS para ver o motivo.'; }
+  else if (qtd) { classe = 'pendente'; titulo = `${qtd} registro(s) pendente(s) de envio`; detalhe = online ? 'Enviando quando o sinal permitir.' : 'Vai enviar sozinho quando voltar a internet.'; }
+  if (estado.sincronizando) detalhe = 'Sincronizando…';
+  else if (estado.ultimaFalhaRede && online) detalhe = estado.ultimaFalhaRede;
+  const baixado = estado.servicos && estado.servicos.baixado_em ? `Lista atualizada em ${fmtDataHora(estado.servicos.baixado_em)}` : 'Lista ainda não baixada';
+  const conexao = !online ? 'Sem internet' : (estado.ultimaFalhaRede && !estado.sincronizando ? 'Internet instável' : 'Com internet');
+  const deOutros = estado.fila.filter(i => estado.sessao && i.usuario_id !== estado.sessao.usuario.id).length;
+  return `
+    <div class="sinc ${classe}">
+      <div class="estado">
+        <strong><span class="bolinha ${online && conexao === 'Com internet' ? 'on' : 'off'}"></span>${conexao} · ${esc(titulo)}</strong>
+        <span class="suave">${esc(detalhe || baixado)}</span>
+        ${deOutros ? `<span class="suave">Há ${deOutros} registro(s) de outro usuário guardado(s) neste celular. Eles serão enviados quando esse usuário entrar de novo.</span>` : ''}
+      </div>
+      <button class="btn btn-pequeno btn-claro" id="btn-sinc" type="button" ${estado.sincronizando || !online ? 'disabled' : ''}>Atualizar</button>
+    </div>`;
+}
+
+function cartaoOs(osBruta) {
+  const os = osComPendencias(osBruta);
+  const temPendencia = Object.keys(os.pendente).length > 0;
+  return `
+    <button class="cartao-os ${esc(os.status)}" type="button" data-os="${esc(os.id)}">
+      <div class="linha1">
+        <span class="hora">${esc(os.hora_agendada || '--:--')}</span>
+        <span>
+          ${temPendencia ? '<span class="etiqueta pend">Pendente de envio</span>' : ''}
+          <span class="etiqueta ${esc(os.status)}">${esc(NOME_STATUS[os.status] || os.status)}</span>
+        </span>
+      </div>
+      <div class="cliente-nome">${esc(os.cliente.nome_fantasia || os.cliente.nome)}</div>
+      <div>${esc(os.tipos_servico || 'Serviço não informado')}</div>
+      <div class="suave">${esc(enderecoTexto(os.local))}</div>
+    </button>`;
+}
+
+function telaLista() {
+  estado.tela = { nome: 'lista' };
+  const u = estado.sessao.usuario;
+  const hoje = hojeAparelho();
+  const lista = estado.servicos ? estado.servicos.servicos : [];
+  const atrasadas = lista.filter(s => s.data_agendada < hoje);
+  const deHoje = lista.filter(s => s.data_agendada === hoje);
+  const proximas = lista.filter(s => s.data_agendada > hoje);
+  const porDia = {};
+  proximas.forEach(s => { (porDia[s.data_agendada] = porDia[s.data_agendada] || []).push(s); });
+
+  const listaVelha = estado.servicos && estado.servicos.hoje !== hoje;
+  $app.innerHTML = `
+    <header class="topo">
+      <h1>Olá, ${esc(u.nome.split(' ')[0])}</h1>
+      <button class="btn btn-pequeno" id="btn-sair" type="button">Sair</button>
+    </header>
+    ${barraSinc()}
+    ${listaVelha ? `<div class="alerta-dia">Esta lista é de ${esc(fmtData(estado.servicos.hoje))}. Conecte-se à internet e toque em Atualizar.</div>` : ''}
+    ${atrasadas.length ? `<h2 class="secao">Em aberto de dias anteriores</h2>${atrasadas.map(cartaoOs).join('')}` : ''}
+    <h2 class="secao">Meus serviços de hoje — ${esc(fmtData(hoje))}</h2>
+    ${deHoje.length ? deHoje.map(cartaoOs).join('') : `<div class="vazio">${estado.servicos ? 'Nenhum serviço para hoje.' : 'Conecte-se à internet para baixar seus serviços.'}</div>`}
+    ${Object.keys(porDia).sort().map(d => `<h2 class="secao">${esc(diaSemana(d))}, ${esc(fmtData(d))}</h2>${porDia[d].map(cartaoOs).join('')}`).join('')}
+    <p class="rodape">Dream Service · versão ${VERSAO_APP}</p>`;
+
+  document.getElementById('btn-sair').onclick = sair;
+  document.getElementById('btn-sinc').onclick = () => sincronizar({ forcarLista: true });
+  $app.querySelectorAll('[data-os]').forEach(b => { b.onclick = () => abrirOs(b.dataset.os); });
+}
+
+function abrirOs(id) {
+  estado.tela = { nome: 'os', osId: id };
+  telaOs(id);
+  window.scrollTo(0, 0);
+  history.pushState({ os: id }, '');
+}
+
+function telaOs(id) {
+  const bruta = estado.servicos && estado.servicos.servicos.find(s => s.id === id);
+  if (!bruta) { estado.tela = { nome: 'lista' }; return telaLista(); }
+  const os = osComPendencias(bruta);
+  const c = os.cliente, l = os.local;
+  const errosDaOs = comErro().filter(i => i.dados && i.dados.os_id === id);
+  const situacao = t => os.pendente[t] === 'pendente' ? ' <span class="etiqueta pend">Pendente de envio</span>'
+    : os.pendente[t] === 'erro' ? ' <span class="etiqueta pend">Com problema</span>'
+      : (os[t + '_em'] ? ' <span class="etiqueta visita_concluida">Enviado</span>' : '');
+  const telefones = [l.telefone_local, c.telefone, c.telefone2].filter(Boolean);
+
+  $app.innerHTML = `
+    <header class="topo">
+      <button class="voltar" id="btn-voltar" type="button" aria-label="Voltar para a lista">‹ Voltar</button>
+      <h1>${esc(fmtData(os.data_agendada))} ${esc(os.hora_agendada || '')}</h1>
+    </header>
+    ${barraSinc()}
+    ${errosDaOs.map(i => `
+      <div class="fila-erro" role="alert">
+        <p><strong>${esc(i.descricao)}</strong> não foi aceito pelo servidor: ${esc(i.erro)}</p>
+        <p>Avise o escritório. Se o escritório pedir, descarte o registro:</p>
+        <button class="btn btn-pequeno btn-claro" data-descartar="${i.id}" type="button">Descartar este registro</button>
+      </div>`).join('')}
+    <section class="bloco">
+      <h2>${esc(c.nome_fantasia || c.nome)}</h2>
+      ${c.nome_fantasia && c.nome !== c.nome_fantasia ? `<p class="suave">${esc(c.nome)}</p>` : ''}
+      <p><span class="etiqueta ${esc(os.status)}">${esc(NOME_STATUS[os.status] || os.status)}</span>${os.numero_os ? ` <span class="suave">OS nº ${esc(os.numero_os)}</span>` : ''}</p>
+      <h3>Serviço</h3><p>${esc(os.tipos_servico || 'Não informado')}</p>
+      ${os.observacoes ? `<h3>Observações</h3><p>${esc(os.observacoes)}</p>` : ''}
+    </section>
+    <section class="bloco">
+      <h3>Endereço${l.descricao ? ' — ' + esc(l.descricao) : ''}</h3>
+      <p>${esc(enderecoTexto(l))}${l.cep ? ' · CEP ' + esc(l.cep) : ''}</p>
+      ${l.ponto_referencia ? `<h3>Referência</h3><p>${esc(l.ponto_referencia)}</p>` : ''}
+      ${l.responsavel_local || c.contato_nome ? `<h3>Falar com</h3><p>${esc(l.responsavel_local || c.contato_nome)}</p>` : ''}
+      ${l.observacoes ? `<h3>Observações do local</h3><p>${esc(l.observacoes)}</p>` : ''}
+      <div class="acoes">
+        <a class="btn btn-claro" href="${esc(linkMapa(l))}" target="_blank" rel="noopener">Abrir no Google Maps</a>
+        ${telefones.map(t => `<a class="btn btn-claro" href="${esc(linkTelefone(t))}">Ligar: ${esc(t)}</a>`).join('')}
+      </div>
+    </section>
+    <section class="bloco">
+      <h3>Registro da visita</h3>
+      <div class="registro"><span>Chegada</span><span>${os.chegada_em ? esc(fmtDataHora(os.chegada_em)) : '—'}${situacao('chegada')}</span></div>
+      <div class="registro"><span>Saída</span><span>${os.saida_em ? esc(fmtDataHora(os.saida_em)) : '—'}${situacao('saida')}</span></div>
+      <div class="acoes">
+        ${!os.chegada_em ? '<button class="btn btn-verde btn-gigante" id="btn-cheguei" type="button">Cheguei</button>' : ''}
+        ${os.chegada_em && !os.saida_em ? '<button class="btn btn-gigante" id="btn-sai" type="button">Saí</button>' : ''}
+        ${os.saida_em ? '<p class="suave">Visita registrada. A FAES digital chega na próxima etapa do sistema.</p>' : ''}
+      </div>
+      <p class="suave">O horário e a localização são registrados no toque, mesmo sem internet.</p>
+    </section>`;
+
+  document.getElementById('btn-voltar').onclick = () => history.back();
+  document.getElementById('btn-sinc').onclick = () => sincronizar({ forcarLista: true });
+  const bc = document.getElementById('btn-cheguei');
+  if (bc) bc.onclick = () => registrarPresenca(id, 'chegada', bc);
+  const bs = document.getElementById('btn-sai');
+  if (bs) bs.onclick = () => registrarPresenca(id, 'saida', bs);
+  $app.querySelectorAll('[data-descartar]').forEach(b => {
+    b.onclick = async () => {
+      if (!confirm('Descartar este registro? Ele não será enviado ao escritório.')) return;
+      await db.filaRemover(Number(b.dataset.descartar));
+      await recarregarFila();
+      redesenhar();
+    };
+  });
+}
+
+async function sair() {
+  await recarregarFila();
+  if (pendentes().length || comErro().length) {
+    alert('Ainda há registros que não foram enviados ao escritório.\n\nConecte-se à internet e toque em "Atualizar" antes de sair.');
+    return;
+  }
+  if (!confirm('Sair do aplicativo neste celular?')) return;
+  const token = estado.sessao.token;
+  chamarApi('logout', {}, token).catch(() => {}); // se não houver internet, o token expira sozinho
+  const usuario = estado.sessao.usuario;
+  estado.sessao = { usuario: { usuario: usuario.usuario, id: usuario.id }, token: '' };
+  estado.servicos = null;
+  await db.kvGravar('sessao', estado.sessao);
+  await db.kvApagar('servicos');
+  telaLogin();
+}
+
+// ---------------------------------------------------------------------------
+// Atualização do aplicativo (service worker)
+
+function registrarServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.register('sw.js').then(reg => {
+    const mostrarAviso = w => {
+      const aviso = document.getElementById('aviso-versao');
+      aviso.hidden = false;
+      document.getElementById('btn-atualizar-app').onclick = () => w.postMessage('ATUALIZAR');
+    };
+    if (reg.waiting && navigator.serviceWorker.controller) mostrarAviso(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const novo = reg.installing;
+      novo.addEventListener('statechange', () => {
+        if (novo.state === 'installed' && navigator.serviceWorker.controller) mostrarAviso(novo);
+      });
+    });
+    setInterval(() => reg.update().catch(() => {}), 30 * 60 * 1000);
+  }).catch(e => console.warn('Service worker não registrado:', e));
+  let recarregando = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (recarregando) return;
+    recarregando = true;
+    location.reload();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Início
+
+async function iniciar() {
+  registrarServiceWorker();
+  db.pedirArmazenamentoPersistente();
+  try {
+    estado.sessao = await db.kvLer('sessao') || null;
+    estado.servicos = await db.kvLer('servicos') || null;
+    await recarregarFila();
+  } catch (e) {
+    $app.innerHTML = `<div class="erro">Este navegador não permite guardar dados (modo anônimo?). Abra no Chrome ou Safari normal.<br>${esc(e.message)}</div>`;
+    return;
+  }
+
+  window.addEventListener('online', () => { redesenhar(); sincronizar(); });
+  window.addEventListener('offline', redesenhar);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sincronizar(); });
+  setInterval(() => { if (document.visibilityState === 'visible') sincronizar(); }, INTERVALO_SINC_MS);
+
+  if (!estado.sessao || !estado.sessao.token) return telaLogin();
+  telaLista();
+  sincronizar();
+}
+
+window.addEventListener('popstate', () => {
+  if (estado.tela.nome === 'os') { estado.tela = { nome: 'lista' }; telaLista(); }
+});
+
+iniciar();
