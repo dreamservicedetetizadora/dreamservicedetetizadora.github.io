@@ -3,8 +3,10 @@
 // guardada no celular (IndexedDB) e só sai da fila quando o servidor confirmar o recebimento.
 import { chamarApi, ErroRede } from './api.js';
 import * as db from './db.js';
+import { telaFaes, iniciarFaes, faesDaOs, garantirNumeros, numerosRestantes } from './faes.js';
 
-const VERSAO_APP = '0.2.0';
+const VERSAO_APP = '0.3.0';
+const RECARREGAR_APOIO_MS = 6 * 60 * 60 * 1000; // produtos/frases/modelos: a cada 6 horas (ou no Atualizar)
 const FUSO = 'America/Sao_Paulo';
 const INTERVALO_SINC_MS = 60 * 1000;
 const RECARREGAR_LISTA_MS = 5 * 60 * 1000;
@@ -16,6 +18,9 @@ const estado = {
   tela: { nome: 'carregando' },
   sincronizando: false,
   ultimaFalhaRede: '',
+  apoio: null,         // dados da FAES (produtos, pragas, frases, modelos, textos)
+  numerosRestantes: 0,
+  faesPorOs: {},       // os_id → FAES local mais recente
   aviso: ''
 };
 
@@ -69,8 +74,8 @@ async function recarregarFila() {
   estado.fila = (await db.filaListar()).sort((a, b) => a.id - b.id);
 }
 
-async function enfileirar(acao, dados, descricao) {
-  await db.filaAdicionar({ usuario_id: estado.sessao.usuario.id, acao, dados, descricao });
+async function enfileirar(acao, dados, descricao, arquivoLocal) {
+  await db.filaAdicionar({ usuario_id: estado.sessao.usuario.id, acao, dados, descricao, arquivo_local: arquivoLocal || '' });
   await recarregarFila();
 }
 
@@ -99,11 +104,29 @@ function sessaoExpirou() {
   telaLogin('Sua sessão expirou. Entre de novo com usuário e PIN. Os registros que ainda não foram enviados continuam guardados no celular.');
 }
 
+/** Arquivo guardado no celular → texto base64 (para ir dentro do JSON). */
+function blobParaBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const leitor = new FileReader();
+    leitor.onload = () => resolve(String(leitor.result).split(',')[1] || '');
+    leitor.onerror = () => reject(leitor.error);
+    leitor.readAsDataURL(blob);
+  });
+}
+
 async function enviarFila() {
   for (const item of pendentes()) {
-    let r;
+    let r, dados = item.dados;
+    if (item.arquivo_local) {
+      const arq = await db.arquivoObter(item.arquivo_local);
+      if (!arq) {
+        await db.filaAtualizar({ ...item, situacao: 'erro', erro: 'Arquivo não encontrado no celular.' });
+        continue;
+      }
+      dados = { ...item.dados, base64: await blobParaBase64(arq.blob) };
+    }
     try {
-      r = await chamarApi(item.acao, item.dados, estado.sessao.token);
+      r = await chamarApi(item.acao, dados, estado.sessao.token, item.arquivo_local ? 90000 : 30000);
     } catch (e) {
       if (e instanceof ErroRede) { estado.ultimaFalhaRede = e.message; return false; }
       throw e;
@@ -116,6 +139,11 @@ async function enviarFila() {
     const codigo = r.erro && r.erro.codigo;
     if (codigo === 'NAO_AUTENTICADO') { sessaoExpirou(); return false; }
     if (codigo === 'OCUPADO' || codigo === 'ERRO_INTERNO') { estado.ultimaFalhaRede = r.erro.mensagem; return false; }
+    if (codigo === 'FAES_NAO_ENVIADA') {
+      // A FAES deste arquivo ainda não chegou. Se ela foi recusada, o arquivo também fica parado (sem travar o resto).
+      const faesComErro = minhaFila().some(i => i.acao === 'faes.enviar' && i.situacao === 'erro' && i.dados.conteudo.id === item.dados.faes_id);
+      if (!faesComErro) { estado.ultimaFalhaRede = r.erro.mensagem; return false; }
+    }
     // Recusado pelo servidor (ex.: OS cancelada). Fica marcado para o técnico ver; não some sozinho.
     await db.filaAtualizar({ ...item, situacao: 'erro', erro: r.erro ? r.erro.mensagem : 'Recusado pelo servidor' });
   }
@@ -147,6 +175,24 @@ async function baixarServicos() {
   estado.ultimaFalhaRede = '';
 }
 
+/** Produtos, pragas, frases e modelos (para a FAES offline) + bloco de números de FAES. */
+async function baixarApoioEReservarNumeros(forcar) {
+  const velho = !estado.apoio || Date.now() - new Date(estado.apoio.baixado_em || 0).getTime() > RECARREGAR_APOIO_MS;
+  try {
+    if (forcar || velho) {
+      const r = await chamarApi('faes.dados_apoio', {}, estado.sessao.token);
+      if (r.ok) {
+        estado.apoio = { ...r.dados, baixado_em: new Date().toISOString() };
+        await db.kvGravar('apoio', estado.apoio);
+      } else if (r.erro.codigo === 'NAO_AUTENTICADO') return sessaoExpirou();
+    }
+    await garantirNumeros(chamarApi, estado.sessao);
+    estado.numerosRestantes = await numerosRestantes(estado.sessao.usuario.id);
+  } catch (e) {
+    if (!(e instanceof ErroRede)) console.warn('Dados da FAES / números:', e.message);
+  }
+}
+
 async function sincronizar({ forcarLista = false } = {}) {
   if (estado.sincronizando || !estado.sessao || !estado.sessao.token) return;
   estado.sincronizando = true;
@@ -159,6 +205,7 @@ async function sincronizar({ forcarLista = false } = {}) {
     const velha = !estado.servicos || Date.now() - new Date(estado.servicos.baixado_em || 0).getTime() > RECARREGAR_LISTA_MS
       || estado.servicos.hoje !== hojeAparelho();
     if (filaOk && (forcarLista || velha)) await baixarServicos();
+    if (filaOk && estado.sessao.token) await baixarApoioEReservarNumeros(forcarLista);
   } catch (e) {
     console.error(e);
     estado.ultimaFalhaRede = 'Erro inesperado: ' + e.message;
@@ -171,13 +218,13 @@ async function sincronizar({ forcarLista = false } = {}) {
 // ---------------------------------------------------------------------------
 // Cheguei / Saí
 
-function pegarLocalizacao() {
+function pegarLocalizacao(tempoLimite = 15000) {
   return new Promise(resolve => {
     if (!('geolocation' in navigator)) return resolve(null);
     navigator.geolocation.getCurrentPosition(
       p => resolve({ latitude: p.coords.latitude, longitude: p.coords.longitude, precisao_m: p.coords.accuracy }),
       () => resolve(null),
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+      { enableHighAccuracy: true, timeout: tempoLimite, maximumAge: 60000 }
     );
   });
 }
@@ -205,9 +252,49 @@ async function registrarPresenca(osId, tipo, botao) {
 // ---------------------------------------------------------------------------
 // Telas
 
-function redesenhar() {
-  if (estado.tela.nome === 'lista') telaLista();
-  else if (estado.tela.nome === 'os') telaOs(estado.tela.osId);
+async function carregarFaesLocais() {
+  const mapa = {};
+  for (const f of await db.faesListar()) {
+    if (!mapa[f.os_id] || mapa[f.os_id].criada_em < f.criada_em) mapa[f.os_id] = f;
+  }
+  estado.faesPorOs = mapa;
+}
+
+// O formulário da FAES NÃO é redesenhado pela sincronização (não pode tirar o foco de quem está digitando).
+async function redesenhar() {
+  if (estado.tela.nome === 'lista') { await carregarFaesLocais(); telaLista(); }
+  else if (estado.tela.nome === 'os') { await carregarFaesLocais(); telaOs(estado.tela.osId); }
+  else if (estado.tela.nome === 'faes') {
+    const f = await db.faesObter(estado.tela.faesId);
+    if (f && f.status !== 'rascunho') telaFaes(appFaes(), f.id);
+  }
+}
+
+/** O que a tela da FAES precisa do aplicativo. */
+function appFaes() {
+  return {
+    estado, $app, avisar, enfileirar, pegarLocalizacao, descricaoAparelho,
+    sincronizar: () => sincronizar(),
+    voltar: () => history.back()
+  };
+}
+
+async function abrirFaes(osId) {
+  const os = estado.servicos.servicos.find(s => s.id === osId);
+  let f = await faesDaOs(osId);
+  if (!f) {
+    if (!confirm('Começar a FAES desta ordem de serviço?\nUm número de FAES será usado.')) return;
+    try {
+      f = await iniciarFaes(appFaes(), os);
+    } catch (e) {
+      alert(e.message);
+      return;
+    }
+  }
+  estado.tela = { nome: 'faes', faesId: f.id, osId };
+  history.pushState({ faes: f.id }, '');
+  await telaFaes(appFaes(), f.id);
+  window.scrollTo(0, 0);
 }
 
 function telaLogin(mensagem = '') {
@@ -296,6 +383,7 @@ function cartaoOs(osBruta) {
         <span class="hora">${esc(os.hora_agendada || '--:--')}</span>
         <span>
           ${temPendencia ? '<span class="etiqueta pend">Pendente de envio</span>' : ''}
+          ${estado.faesPorOs[os.id] ? `<span class="etiqueta">FAES ${esc(estado.faesPorOs[os.id].numero_formatado)}${estado.faesPorOs[os.id].status === 'rascunho' ? ' (rascunho)' : ' ✓'}</span>` : ''}
           <span class="etiqueta ${esc(os.status)}">${esc(NOME_STATUS[os.status] || os.status)}</span>
         </span>
       </div>
@@ -337,8 +425,7 @@ function telaLista() {
 
 function abrirOs(id) {
   estado.tela = { nome: 'os', osId: id };
-  telaOs(id);
-  window.scrollTo(0, 0);
+  redesenhar().then(() => window.scrollTo(0, 0));
   history.pushState({ os: id }, '');
 }
 
@@ -390,10 +477,22 @@ function telaOs(id) {
       <div class="acoes">
         ${!os.chegada_em ? '<button class="btn btn-verde btn-gigante" id="btn-cheguei" type="button">Cheguei</button>' : ''}
         ${os.chegada_em && !os.saida_em ? '<button class="btn btn-gigante" id="btn-sai" type="button">Saí</button>' : ''}
-        ${os.saida_em ? '<p class="suave">Visita registrada. A FAES digital chega na próxima etapa do sistema.</p>' : ''}
       </div>
       <p class="suave">O horário e a localização são registrados no toque, mesmo sem internet.</p>
+    </section>
+    <section class="bloco">
+      <h3>FAES</h3>
+      ${(() => {
+        const f = estado.faesPorOs[id];
+        if (!f) return `<button class="btn btn-gigante" id="btn-faes" type="button">Preencher FAES</button>
+          <p class="suave">${estado.numerosRestantes ? `${estado.numerosRestantes} número(s) de FAES reservado(s) neste celular.` : 'Abra com internet uma vez para reservar números de FAES.'}</p>`;
+        if (f.status === 'rascunho') return `<button class="btn btn-gigante" id="btn-faes" type="button">Continuar FAES nº ${esc(f.numero_formatado)}</button>
+          <p class="suave">Rascunho salvo no celular (etapa ${esc(f.etapa)} de 8).</p>`;
+        return `<button class="btn btn-claro" id="btn-faes" type="button">Ver FAES nº ${esc(f.numero_formatado)} (travada)</button>`;
+      })()}
     </section>`;
+  const bf = document.getElementById('btn-faes');
+  if (bf) bf.onclick = () => abrirFaes(id);
 
   document.getElementById('btn-voltar').onclick = () => history.back();
   document.getElementById('btn-sinc').onclick = () => sincronizar({ forcarLista: true });
@@ -466,7 +565,10 @@ async function iniciar() {
   try {
     estado.sessao = await db.kvLer('sessao') || null;
     estado.servicos = await db.kvLer('servicos') || null;
+    estado.apoio = await db.kvLer('apoio') || null;
     await recarregarFila();
+    await carregarFaesLocais();
+    if (estado.sessao && estado.sessao.usuario && estado.sessao.usuario.id) estado.numerosRestantes = await numerosRestantes(estado.sessao.usuario.id);
   } catch (e) {
     $app.innerHTML = `<div class="erro">Este navegador não permite guardar dados (modo anônimo?). Abra no Chrome ou Safari normal.<br>${esc(e.message)}</div>`;
     return;
@@ -483,7 +585,8 @@ async function iniciar() {
 }
 
 window.addEventListener('popstate', () => {
-  if (estado.tela.nome === 'os') { estado.tela = { nome: 'lista' }; telaLista(); }
+  if (estado.tela.nome === 'faes') { estado.tela = { nome: 'os', osId: estado.tela.osId }; redesenhar(); window.scrollTo(0, 0); }
+  else if (estado.tela.nome === 'os') { estado.tela = { nome: 'lista' }; redesenhar(); }
 });
 
 iniciar();

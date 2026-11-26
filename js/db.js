@@ -2,7 +2,7 @@
 // O que está aqui continua guardado mesmo sem internet e depois de fechar o aplicativo.
 
 const NOME = 'dream-tecnico';
-const VERSAO = 1;
+const VERSAO = 2; // 2: FAES e arquivos (fotos/assinaturas)
 let conexao = null;
 
 function abrir() {
@@ -13,7 +13,10 @@ function abrir() {
       const db = req.result;
       if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
       if (!db.objectStoreNames.contains('fila')) db.createObjectStore('fila', { keyPath: 'id', autoIncrement: true });
+      if (!db.objectStoreNames.contains('faes')) db.createObjectStore('faes', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('arquivos')) db.createObjectStore('arquivos', { keyPath: 'id' });
     };
+    req.onblocked = () => console.warn('Atualização do banco local aguardando outra aba fechar.');
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
@@ -40,6 +43,14 @@ export const filaAdicionar = item => operacao('fila', 'readwrite', s => s.add({ 
 export const filaListar = () => operacao('fila', 'readonly', s => s.getAll());
 export const filaAtualizar = item => operacao('fila', 'readwrite', s => s.put(item));
 export const filaRemover = id => operacao('fila', 'readwrite', s => s.delete(id));
+
+// FAES (rascunhos e travadas) e arquivos (Blob da foto/assinatura), guardados no celular
+export const faesObter = id => operacao('faes', 'readonly', s => s.get(id));
+export const faesGravar = f => operacao('faes', 'readwrite', s => s.put(f));
+export const faesListar = () => operacao('faes', 'readonly', s => s.getAll());
+export const arquivoObter = id => operacao('arquivos', 'readonly', s => s.get(id));
+export const arquivoGravar = a => operacao('arquivos', 'readwrite', s => s.put(a));
+export const arquivoApagar = id => operacao('arquivos', 'readwrite', s => s.delete(id));
 
 /** Pede ao navegador para não apagar os dados do aplicativo quando faltar espaço. */
 export async function pedirArmazenamentoPersistente() {
