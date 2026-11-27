@@ -3,9 +3,9 @@
 // guardada no celular (IndexedDB) e só sai da fila quando o servidor confirmar o recebimento.
 import { chamarApi, ErroRede } from './api.js';
 import * as db from './db.js';
-import { telaFaes, iniciarFaes, faesDaOs, garantirNumeros, numerosRestantes } from './faes.js';
+import { telaFaes, iniciarFaes, faesDaOs, garantirNumeros, numerosRestantes, bloqueiosDaOs, descartarRascunhoAntigo } from './faes.js';
 
-const VERSAO_APP = '0.3.0';
+const VERSAO_APP = '0.4.0';
 const RECARREGAR_APOIO_MS = 6 * 60 * 60 * 1000; // produtos/frases/modelos: a cada 6 horas (ou no Atualizar)
 const FUSO = 'America/Sao_Paulo';
 const INTERVALO_SINC_MS = 60 * 1000;
@@ -254,7 +254,9 @@ async function registrarPresenca(osId, tipo, botao) {
 
 async function carregarFaesLocais() {
   const mapa = {};
-  for (const f of await db.faesListar()) {
+  for (let f of await db.faesListar()) {
+    f = await descartarRascunhoAntigo(f); // rascunhos da versão de 8 etapas
+    if (!f) continue;
     if (!mapa[f.os_id] || mapa[f.os_id].criada_em < f.criada_em) mapa[f.os_id] = f;
   }
   estado.faesPorOs = mapa;
@@ -273,17 +275,29 @@ async function redesenhar() {
 /** O que a tela da FAES precisa do aplicativo. */
 function appFaes() {
   return {
-    estado, $app, avisar, enfileirar, pegarLocalizacao, descricaoAparelho,
+    estado, $app, avisar, enfileirar, pegarLocalizacao, descricaoAparelho, registrarSaidaAutomatica,
     sincronizar: () => sincronizar(),
     voltar: () => history.back()
   };
 }
 
-async function abrirFaes(osId) {
+/** Saída registrada junto com a FAES (passo 3). Não registra de novo se já houver saída. */
+async function registrarSaidaAutomatica(osId, loc) {
+  const bruta = estado.servicos && estado.servicos.servicos.find(s => s.id === osId);
+  if (!bruta || osComPendencias(bruta).saida_em) return;
+  const nome = bruta.cliente ? bruta.cliente.nome : '';
+  await enfileirar('os.registrar_presenca', {
+    os_id: osId, tipo: 'saida', em: new Date().toISOString(),
+    latitude: loc ? loc.latitude : '', longitude: loc ? loc.longitude : '', precisao_m: loc && loc.precisao_m ? Math.round(loc.precisao_m) : ''
+  }, `Saída — ${nome}`);
+}
+
+async function abrirFaes(osId, tela) {
   const os = estado.servicos.servicos.find(s => s.id === osId);
-  let f = await faesDaOs(osId);
+  let f = await descartarRascunhoAntigo(await faesDaOs(osId));
   if (!f) {
-    if (!confirm('Começar a FAES desta ordem de serviço?\nUm número de FAES será usado.')) return;
+    const bloqueios = bloqueiosDaOs(os, estado.apoio);
+    if (bloqueios.length) { alert(bloqueios.join('\n\n')); return; }
     try {
       f = await iniciarFaes(appFaes(), os);
     } catch (e) {
@@ -293,7 +307,7 @@ async function abrirFaes(osId) {
   }
   estado.tela = { nome: 'faes', faesId: f.id, osId };
   history.pushState({ faes: f.id }, '');
-  await telaFaes(appFaes(), f.id);
+  await telaFaes(appFaes(), f.id, f.status === 'rascunho' ? tela : undefined);
   window.scrollTo(0, 0);
 }
 
@@ -383,7 +397,7 @@ function cartaoOs(osBruta) {
         <span class="hora">${esc(os.hora_agendada || '--:--')}</span>
         <span>
           ${temPendencia ? '<span class="etiqueta pend">Pendente de envio</span>' : ''}
-          ${estado.faesPorOs[os.id] ? `<span class="etiqueta">FAES ${esc(estado.faesPorOs[os.id].numero_formatado)}${estado.faesPorOs[os.id].status === 'rascunho' ? ' (rascunho)' : ' ✓'}</span>` : ''}
+          ${estado.faesPorOs[os.id] ? `<span class="etiqueta">${estado.faesPorOs[os.id].status === 'rascunho' ? 'FAES em andamento' : 'FAES ' + esc(estado.faesPorOs[os.id].numero_formatado) + ' ✓'}</span>` : ''}
           <span class="etiqueta ${esc(os.status)}">${esc(NOME_STATUS[os.status] || os.status)}</span>
         </span>
       </div>
@@ -429,15 +443,52 @@ function abrirOs(id) {
   history.pushState({ os: id }, '');
 }
 
+/** Os 3 passos da visita: 1 Cheguei · 2 Execução · 3 Assinaturas e Saí. */
+function blocoVisita(os, id) {
+  const situacao = t => os.pendente[t] === 'pendente' ? ' <span class="etiqueta pend">Pendente de envio</span>'
+    : os.pendente[t] === 'erro' ? ' <span class="etiqueta pend">Com problema</span>'
+      : (os[t + '_em'] ? ' <span class="etiqueta visita_concluida">Enviado</span>' : '');
+  const f = estado.faesPorOs[id];
+  const travada = f && f.status !== 'rascunho';
+  const bloqueios = f ? [] : bloqueiosDaOs(os, estado.apoio);
+  const passo = (n, titulo, feito, conteudo) => `<div class="passo-os ${feito ? 'feito' : ''}"><div class="passo-num">${feito ? '✓' : n}</div>
+    <div class="passo-corpo"><strong>${titulo}</strong>${conteudo}</div></div>`;
+  const p1 = os.chegada_em ? `<p>${esc(fmtDataHora(os.chegada_em))}${situacao('chegada')}</p>`
+    : '<button class="btn btn-verde btn-gigante" id="btn-cheguei" type="button">Cheguei</button><p class="suave">Hora e localização registradas no toque, mesmo sem internet.</p>';
+  let p2, p3;
+  if (travada) {
+    p2 = '<p>Produtos, fotos e observação registrados.</p>';
+    p3 = `<p>FAES nº ${esc(f.numero_formatado)} gerada e travada.</p>
+      <p>Saída: ${os.saida_em ? esc(fmtDataHora(os.saida_em)) + situacao('saida') : '—'}</p>
+      <button class="btn btn-claro" id="btn-ver-faes" type="button">Ver FAES nº ${esc(f.numero_formatado)}</button>`;
+  } else if (os.saida_em) {
+    p2 = '<p class="suave">Não feita.</p>';
+    p3 = `<p>Saída sem FAES: ${esc(fmtDataHora(os.saida_em))}${situacao('saida')}</p>`;
+  } else {
+    const avisos = bloqueios.length ? `<div class="aviso-laranja">${bloqueios.map(esc).join('<br>')}</div>` : '';
+    p2 = !os.chegada_em ? '<p class="suave">Depois do Cheguei.</p>'
+      : avisos + `<button class="btn btn-gigante" id="btn-execucao" type="button" ${bloqueios.length ? 'disabled' : ''}>${f ? 'Continuar execução' : 'Execução'}</button>`;
+    p3 = f && f.tela === 'assinaturas' ? '<button class="btn btn-verde btn-gigante" id="btn-assinaturas" type="button">Assinaturas e Saí</button>'
+      : '<p class="suave">Depois da execução: técnico e cliente assinam, a FAES é gerada e a saída é registrada.</p>';
+  }
+  const semFaes = os.chegada_em && !os.saida_em && !travada
+    ? '<details class="sem-faes"><summary>Não foi possível fazer o serviço?</summary><p class="suave">Registra a saída sem gerar FAES (ex.: cliente ausente). Avise o escritório.</p><button class="btn btn-claro" id="btn-sai" type="button">Registrar saída sem FAES</button></details>' : '';
+  return `<section class="bloco">
+      <h3>Visita</h3>
+      ${passo(1, 'Cheguei', !!os.chegada_em, p1)}
+      ${passo(2, 'Execução', travada || (f && f.tela === 'assinaturas'), p2)}
+      ${passo(3, 'Assinaturas e Saí', travada, p3)}
+      ${semFaes}
+      ${!travada && os.chegada_em && !os.saida_em ? `<p class="suave">${estado.numerosRestantes ? estado.numerosRestantes + ' número(s) de FAES reservado(s) neste celular.' : 'Abra com internet uma vez para reservar números de FAES.'}</p>` : ''}
+    </section>`;
+}
+
 function telaOs(id) {
   const bruta = estado.servicos && estado.servicos.servicos.find(s => s.id === id);
   if (!bruta) { estado.tela = { nome: 'lista' }; return telaLista(); }
   const os = osComPendencias(bruta);
   const c = os.cliente, l = os.local;
   const errosDaOs = comErro().filter(i => i.dados && i.dados.os_id === id);
-  const situacao = t => os.pendente[t] === 'pendente' ? ' <span class="etiqueta pend">Pendente de envio</span>'
-    : os.pendente[t] === 'erro' ? ' <span class="etiqueta pend">Com problema</span>'
-      : (os[t + '_em'] ? ' <span class="etiqueta visita_concluida">Enviado</span>' : '');
   const telefones = [l.telefone_local, c.telefone, c.telefone2].filter(Boolean);
 
   $app.innerHTML = `
@@ -470,29 +521,13 @@ function telaOs(id) {
         ${telefones.map(t => `<a class="btn btn-claro" href="${esc(linkTelefone(t))}">Ligar: ${esc(t)}</a>`).join('')}
       </div>
     </section>
-    <section class="bloco">
-      <h3>Registro da visita</h3>
-      <div class="registro"><span>Chegada</span><span>${os.chegada_em ? esc(fmtDataHora(os.chegada_em)) : '—'}${situacao('chegada')}</span></div>
-      <div class="registro"><span>Saída</span><span>${os.saida_em ? esc(fmtDataHora(os.saida_em)) : '—'}${situacao('saida')}</span></div>
-      <div class="acoes">
-        ${!os.chegada_em ? '<button class="btn btn-verde btn-gigante" id="btn-cheguei" type="button">Cheguei</button>' : ''}
-        ${os.chegada_em && !os.saida_em ? '<button class="btn btn-gigante" id="btn-sai" type="button">Saí</button>' : ''}
-      </div>
-      <p class="suave">O horário e a localização são registrados no toque, mesmo sem internet.</p>
-    </section>
-    <section class="bloco">
-      <h3>FAES</h3>
-      ${(() => {
-        const f = estado.faesPorOs[id];
-        if (!f) return `<button class="btn btn-gigante" id="btn-faes" type="button">Preencher FAES</button>
-          <p class="suave">${estado.numerosRestantes ? `${estado.numerosRestantes} número(s) de FAES reservado(s) neste celular.` : 'Abra com internet uma vez para reservar números de FAES.'}</p>`;
-        if (f.status === 'rascunho') return `<button class="btn btn-gigante" id="btn-faes" type="button">Continuar FAES nº ${esc(f.numero_formatado)}</button>
-          <p class="suave">Rascunho salvo no celular (etapa ${esc(f.etapa)} de 8).</p>`;
-        return `<button class="btn btn-claro" id="btn-faes" type="button">Ver FAES nº ${esc(f.numero_formatado)} (travada)</button>`;
-      })()}
-    </section>`;
-  const bf = document.getElementById('btn-faes');
-  if (bf) bf.onclick = () => abrirFaes(id);
+    ${blocoVisita(os, id)}`;
+  const bf = document.getElementById('btn-execucao');
+  if (bf) bf.onclick = () => abrirFaes(id, 'execucao');
+  const ba = document.getElementById('btn-assinaturas');
+  if (ba) ba.onclick = () => abrirFaes(id, 'assinaturas');
+  const bv = document.getElementById('btn-ver-faes');
+  if (bv) bv.onclick = () => abrirFaes(id);
 
   document.getElementById('btn-voltar').onclick = () => history.back();
   document.getElementById('btn-sinc').onclick = () => sincronizar({ forcarLista: true });

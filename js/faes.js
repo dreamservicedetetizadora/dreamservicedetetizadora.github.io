@@ -1,27 +1,27 @@
-// FAES digital no celular: formulário em etapas, salvamento automático, assinaturas, revisão e trava.
-// Tudo funciona sem internet. Ao travar (assinatura do cliente), a FAES e os arquivos entram na fila de envio.
+// FAES digital no celular — versão simplificada (Prompt 3b).
+// O escritório já preenche, ao lançar a OS, tudo o que se sabe antes do serviço (cliente, avaliação, local,
+// pragas, parecer, produtos com diluição e quantidade previstas). O responsável pela avaliação prévia e a
+// assinatura dele vêm do cadastro do escritório. O técnico faz só 3 telas:
+//   1. Cheguei (na tela da OS)
+//   2. Execução: confirma ou corrige produtos (quantidade, diluição, concentração, observações), fotos, observação
+//   3. Assinaturas e Saí: assina como controlador, o cliente assina → FAES travada + Saí registrado
+// Tudo funciona sem internet. Ao travar, a FAES e os arquivos entram na fila de envio.
 import * as db from './db.js';
 import { canonico, sha256Texto, sha256Bytes, hashDoPapel } from './hash.js';
 import { comprimirFoto, escolherFoto, pedirAssinatura } from './midia.js';
+import { recalcular, UNIDADES_DOSE, UNIDADES_CALDA } from './calculo.js';
 
 const FUSO = 'America/Sao_Paulo';
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const hoje = () => new Intl.DateTimeFormat('en-CA', { timeZone: FUSO }).format(new Date());
 const fmtData = s => (s && /^\d{4}-\d{2}-\d{2}$/.test(s)) ? s.split('-').reverse().join('/') : (s || '');
 const fmtDataHora = iso => iso ? new Intl.DateTimeFormat('pt-BR', { timeZone: FUSO, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(iso)) : '';
-const normalizar = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now() + '-' + Math.random().toString(16).slice(2));
+const fmtNum = v => String(v ?? '').replace('.', ',');
 
-const ETAPAS = ['Cliente', 'Avaliação', 'Local', 'Pragas', 'Parecer', 'Produtos', 'Fotos', 'Revisão'];
-const RAMOS = { condominio: 'Condomínio', residencia: 'Residência', industria: 'Indústria', hospital: 'Hospital', escola: 'Escola', orgao_publico: 'Órgão público', comercio: 'Comércio', outro: 'Outro' };
-const TIPOS = { proposta_tecnica: 'Proposta técnica', monitoramento: 'Monitoramento' };
+export const RAMOS = { condominio: 'Condomínio', residencia: 'Residência', industria: 'Indústria', hospital: 'Hospital', escola: 'Escola', orgao_publico: 'Órgão público', comercio: 'Comércio', outro: 'Outro' };
+export const TIPOS = { proposta_tecnica: 'Proposta técnica', monitoramento: 'Monitoramento' };
 const MOMENTOS = { antes: 'Antes', durante: 'Durante', depois: 'Depois', outro: 'Outro' };
-const AJUDA = {
-  area_interna_descricao: 'Indícios de pragas e vetores? Existe abrigo, acesso, água, alimento favoráveis à praga? Mapeamento de infestações ou indícios. Sugestões de medidas de controle (telas, vedação de frestas e aberturas, eliminação de abrigos, de água acumulada e resíduos).',
-  area_externa_descricao: 'Indícios? Abrigo/acesso/água/alimento? Mapeamento. Controle da eficiência das iscas (consumo ou rejeição), se aplicável.',
-  areas_vicinais: 'Limitação ou impedimento ao uso de produto químico? Indícios no entorno?',
-  parecer_rt: 'Cubra: grau de infestação; produtos e formas de apresentação; método de aplicação; orientações ao contratante antes, durante e após; EPI dos aplicadores; prazo de assistência técnica; medidas de controle sugeridas.'
-};
 
 // ---------------------------------------------------------------------------
 // Numeração (bloco reservado por aparelho e por usuário)
@@ -49,7 +49,7 @@ export async function garantirNumeros(chamarApi, sessao) {
   await db.kvGravar(chave, n);
 }
 
-/** Usa o próximo número reservado. Grava ANTES de criar a FAES: no pior caso sobra um número sem uso, nunca repete. */
+/** Usa o próximo número reservado. Grava ANTES de usar: no pior caso sobra um número sem uso, nunca repete. */
 async function usarNumero(usuarioId) {
   const chave = chaveNumeracao(usuarioId);
   const n = await db.kvLer(chave) || { faixas: [] };
@@ -69,42 +69,73 @@ export async function faesDaOs(osId) {
   return todas.sort((a, b) => b.criada_em.localeCompare(a.criada_em))[0] || null;
 }
 
+/** Rascunho da versão antiga (8 etapas): é descartado (só existiam rascunhos de teste). */
+export async function descartarRascunhoAntigo(f) {
+  if (!f || f.status !== 'rascunho' || f.versao === '2') return f;
+  for (const x of f.fotos || []) await db.arquivoApagar(x.arquivo_id);
+  if (f.mapeamento) await db.arquivoApagar(f.mapeamento.id);
+  for (const a of Object.values(f.assinaturas || {})) if (a && a.arquivo_id) await db.arquivoApagar(a.arquivo_id);
+  await db.faesApagar(f.id);
+  return null;
+}
+
 function enderecoCompleto(l = {}) {
   const linha = [[l.endereco, l.numero].filter(Boolean).join(', '), l.complemento, l.bairro].filter(Boolean).join(' — ');
   return linha + (l.cep ? ' — CEP ' + l.cep : '');
 }
 
-function garantiaDaOs(os, apoio) {
-  const partes = String(os.tipos_servico || '').split(/[;,]/).map(normalizar).filter(Boolean);
-  for (const p of partes) {
-    const t = (apoio.tipos_servico || []).find(x => normalizar(x.nome).startsWith(p) || p.startsWith(normalizar(x.nome).split(' ')[0]));
-    if (t && t.garantia_dias) return t.garantia_dias;
-  }
-  return '';
+/** O que impede o técnico de gerar a FAES desta OS (falta do escritório). */
+export function bloqueiosDaOs(os, apoio) {
+  const b = [];
+  if (!os.faes_previa) b.push('A OS foi lançada antes da FAES simplificada: peça ao escritório para completar a OS.');
+  else if ((os.faes_pendencias || []).length) b.push('O escritório ainda não completou a OS. Falta: ' + os.faes_pendencias.join(', ') + '.');
+  if (!apoio || !apoio.avaliador) b.push('Toque em Atualizar com internet para baixar os dados da FAES.');
+  else if (!apoio.avaliador.assinatura_hash) b.push('O escritório ainda não cadastrou a assinatura do responsável pela avaliação prévia (Configurações do painel).');
+  return b;
+}
+
+function novoProduto(prod = {}, previsto = {}) {
+  return recalcular({
+    produto_id: prod.id || previsto.produto_id || '', produto_nome: prod.nome || previsto.produto_nome || '',
+    ingrediente_ativo: prod.ingrediente_ativo || '', grupo_quimico: prod.grupo_quimico || '',
+    praga_alvo: previsto.praga_alvo ?? prod.praga_alvo ?? '', prazo_assistencia_dias: previsto.prazo_assistencia_dias || '',
+    modo: previsto.modo || 'diluido', dose_produto: previsto.dose_produto || '', dose_unidade: previsto.dose_unidade || 'ml',
+    volume_calda: previsto.volume_calda || '', calda_unidade: previsto.calda_unidade || 'L', diluente: previsto.diluente || 'água',
+    concentracao_produto: previsto.concentracao_produto || prod.concentracao || '', concentracao_uso: previsto.concentracao_uso || '',
+    observacoes: previsto.observacoes || '',
+    quantidade_prevista: previsto.quantidade_prevista || '', quantidade: previsto.quantidade_prevista || '',
+    unidade_medida: previsto.unidade_medida || prod.unidade_medida || '',
+    previsto: !!previsto.produto_id, confirmado: false, usado: true
+  });
 }
 
 export async function iniciarFaes(app, os) {
   const u = app.estado.sessao.usuario;
-  const numero = await usarNumero(u.id);
-  if (!numero) throw new Error('Sem números de FAES reservados neste celular. Conecte-se à internet uma vez e toque em Atualizar.');
-  const digitos = Number((app.estado.apoio && app.estado.apoio.textos.digitos) || 4);
+  const apoio = app.estado.apoio || {};
+  const p = os.faes_previa || {};
   const c = os.cliente || {}, l = os.local || {};
+  const modelo = (apoio.modelos_parecer || []).find(m => m.id === p.parecer_modelo_id);
+  const catalogo = Object.fromEntries((apoio.produtos || []).map(x => [x.id, x]));
+  const av = apoio.avaliador || {};
   const f = {
-    id: uuid(), os_id: os.id, usuario_id: u.id, numero: String(numero), numero_formatado: String(numero).padStart(digitos, '0'),
-    dispositivo_id: await dispositivoId(), status: 'rascunho', etapa: 1, criada_em: new Date().toISOString(),
-    garantia_padrao: garantiaDaOs(os, app.estado.apoio || {}),
+    versao: '2', id: uuid(), os_id: os.id, usuario_id: u.id, numero: '', numero_formatado: '',
+    dispositivo_id: await dispositivoId(), status: 'rascunho', tela: 'execucao', criada_em: new Date().toISOString(),
     dados: {
       cliente: {
-        nome: c.nome || '', ramo_atividade: c.ramo_atividade || '', ramo_atividade_outro: '',
-        endereco: enderecoCompleto(l), municipio: [l.municipio, l.uf].filter(Boolean).join('/'), telefone: l.telefone_local || c.telefone || ''
+        nome: c.nome || '', ramo_atividade: c.ramo_atividade || '', ramo_atividade_outro: c.ramo_atividade_outro || '',
+        endereco: enderecoCompleto(l), municipio: [l.municipio, l.uf].filter(Boolean).join('/'),
+        telefone: p.contato_telefone || l.telefone_local || c.telefone || '', contato_nome: p.contato_nome || l.responsavel_local || c.contato_nome || ''
       },
-      tipo_avaliacao: '', data_avaliacao: hoje(),
-      area_interna_descricao: '', area_interna_m2: '', area_externa_descricao: '', area_externa_m2: '', areas_vicinais: '',
-      pragas: [], pragas_outros: '', outras_especies: '',
-      avaliador: { nome: u.nome || '', funcao: u.funcao || '' },
-      parecer: { modelo_id: '', texto: '', texto_modelo: '' },
-      produtos: [], mapeamento_iscas: '',
-      data_execucao: hoje(), controlador: { nome: u.nome || '' }, cliente_nome_legivel: ''
+      tipo_avaliacao: p.tipo_avaliacao || '', data_avaliacao: p.data_avaliacao || '',
+      area_interna_descricao: p.area_interna_descricao || '', area_interna_m2: p.area_interna_m2 || '',
+      area_externa_descricao: p.area_externa_descricao || '', area_externa_m2: p.area_externa_m2 || '', areas_vicinais: p.areas_vicinais || '',
+      pragas: [...(p.pragas || [])], pragas_previstas: [...(p.pragas || [])], pragas_outros: p.pragas_outros || '', outras_especies: p.outras_especies || '',
+      avaliador: { nome: av.nome || '', funcao: av.funcao || '', assinatura_hash: av.assinatura_hash || '' },
+      parecer: { modelo_id: p.parecer_modelo_id || '', texto: p.parecer_texto || '', texto_modelo: modelo ? modelo.texto : '' },
+      produtos: (p.produtos_previstos || []).map(x => novoProduto(catalogo[x.produto_id], x)),
+      mapeamento_iscas: p.mapeamento_iscas || '',
+      croqui_cadastro: l.croqui_hash ? { id: l.croqui_arquivo_id, hash: l.croqui_hash, atualizado_em: l.croqui_atualizado_em } : null,
+      data_execucao: hoje(), controlador: { nome: u.nome || '' }, observacao_tecnico: '', cliente_nome_legivel: ''
     },
     fotos: [], mapeamento: null, assinaturas: {}
   };
@@ -112,87 +143,74 @@ export async function iniciarFaes(app, os) {
   return f;
 }
 
+const s = v => String(v ?? '').trim();
+const mesmaLista = (a, b) => [...a].sort().join('|') === [...b].sort().join('|');
+
 /** Conteúdo oficial (o que é assinado, travado e enviado). Só textos, sempre na mesma forma. */
 function montarConteudo(f) {
-  const d = f.dados, s = v => String(v ?? '').trim();
+  const d = f.dados;
   const parecerAlterado = !d.parecer.modelo_id || s(d.parecer.texto) !== s(d.parecer.texto_modelo);
-  const c = {
-    versao: '1', id: f.id, numero: f.numero, numero_formatado: f.numero_formatado, ordem_servico_id: f.os_id, dispositivo_id: f.dispositivo_id,
+  const mapa = d.mapeamento_iscas !== 'sim' ? null
+    : f.mapeamento ? { origem: 'local', id: f.mapeamento.id, hash: f.mapeamento.hash }
+      : d.croqui_cadastro ? { origem: 'cadastro', id: d.croqui_cadastro.id, hash: d.croqui_cadastro.hash } : null;
+  return {
+    versao: '2', id: f.id, numero: f.numero, numero_formatado: f.numero_formatado, ordem_servico_id: f.os_id, dispositivo_id: f.dispositivo_id,
     cliente: { nome: s(d.cliente.nome), ramo_atividade: s(d.cliente.ramo_atividade), ramo_atividade_outro: s(d.cliente.ramo_atividade_outro),
-      endereco: s(d.cliente.endereco), municipio: s(d.cliente.municipio), telefone: s(d.cliente.telefone) },
+      endereco: s(d.cliente.endereco), municipio: s(d.cliente.municipio), telefone: s(d.cliente.telefone), contato_nome: s(d.cliente.contato_nome) },
     tipo_avaliacao: s(d.tipo_avaliacao), data_avaliacao: s(d.data_avaliacao),
     area_interna_descricao: s(d.area_interna_descricao), area_interna_m2: s(d.area_interna_m2).replace(',', '.'),
     area_externa_descricao: s(d.area_externa_descricao), area_externa_m2: s(d.area_externa_m2).replace(',', '.'),
     areas_vicinais: s(d.areas_vicinais),
     pragas: d.pragas.map(s), pragas_outros: s(d.pragas_outros), outras_especies: s(d.outras_especies),
-    avaliador: { nome: s(d.avaliador.nome), funcao: s(d.avaliador.funcao) },
+    pragas_alteradas_no_local: mesmaLista(d.pragas, d.pragas_previstas) ? 'nao' : 'sim',
+    avaliador: { nome: s(d.avaliador.nome), funcao: s(d.avaliador.funcao), assinatura_hash: s(d.avaliador.assinatura_hash) },
     parecer: { modelo_id: s(d.parecer.modelo_id), texto: s(d.parecer.texto), alterado: parecerAlterado ? 'sim' : 'nao' },
-    produtos: d.produtos.map(p => ({
+    produtos: d.produtos.filter(p => p.usado).map(p => ({
       produto_id: s(p.produto_id), produto_nome: s(p.produto_nome), ingrediente_ativo: s(p.ingrediente_ativo), grupo_quimico: s(p.grupo_quimico),
-      praga_alvo: s(p.praga_alvo), prazo_assistencia_dias: s(p.prazo_assistencia_dias), concentracao_uso: s(p.concentracao_uso),
-      observacoes_diluicao: s(p.observacoes_diluicao), quantidade: s(p.quantidade).replace(',', '.'), unidade_medida: s(p.unidade_medida)
+      praga_alvo: s(p.praga_alvo), prazo_assistencia_dias: s(p.prazo_assistencia_dias),
+      modo: p.modo === 'pronto_uso' ? 'pronto_uso' : 'diluido',
+      dose_produto: p.modo === 'pronto_uso' ? '' : s(p.dose_produto).replace(',', '.'), dose_unidade: p.modo === 'pronto_uso' ? '' : s(p.dose_unidade),
+      volume_calda: p.modo === 'pronto_uso' ? '' : s(p.volume_calda).replace(',', '.'), calda_unidade: p.modo === 'pronto_uso' ? '' : s(p.calda_unidade),
+      diluente: p.modo === 'pronto_uso' ? '' : s(p.diluente),
+      concentracao_produto: s(p.concentracao_produto), concentracao_uso: s(p.concentracao_uso), concentracao_calculada: p.concentracao_calculada === 'sim' ? 'sim' : 'nao',
+      observacoes: s(p.observacoes), observacoes_diluicao: s(p.observacoes_diluicao),
+      quantidade_prevista: s(p.quantidade_prevista).replace(',', '.'), quantidade: s(p.quantidade).replace(',', '.'), unidade_medida: s(p.unidade_medida)
     })),
-    mapeamento_iscas: s(d.mapeamento_iscas),
-    mapeamento_arquivo: d.mapeamento_iscas === 'sim' && f.mapeamento ? { id: f.mapeamento.id, hash: f.mapeamento.hash } : null,
+    mapeamento_iscas: s(d.mapeamento_iscas), mapeamento_arquivo: mapa,
     data_execucao: s(d.data_execucao), controlador: { nome: s(d.controlador.nome) },
+    observacao_tecnico: s(d.observacao_tecnico),
     fotos: f.fotos.map(x => ({ id: x.id, momento: x.momento, legenda: s(x.legenda), tirada_em: x.tirada_em, latitude: s(x.latitude), longitude: s(x.longitude), hash: x.hash })),
-    assinaturas: ['avaliador', 'controlador'].filter(p => f.assinaturas[p]).map(p => {
+    assinaturas: ['controlador'].filter(p => f.assinaturas[p]).map(p => {
       const a = f.assinaturas[p];
       return { papel: p, nome: a.nome, assinado_em: a.assinado_em, latitude: s(a.latitude), longitude: s(a.longitude), dispositivo: a.dispositivo, hash_arquivo: a.hash_arquivo, hash_conteudo: a.hash_conteudo };
     }),
     cliente_nome_legivel: s(d.cliente_nome_legivel)
   };
-  return c;
 }
 
-/** Situação de cada assinatura: 'ok', 'falta' ou 'refazer' (a FAES mudou depois de assinar). */
-async function situacaoAssinaturas(f) {
-  const c = montarConteudo(f);
-  const r = {};
-  for (const p of ['avaliador', 'controlador']) {
-    const a = f.assinaturas[p];
-    r[p] = !a ? 'falta' : (a.hash_conteudo === await hashDoPapel(c, p) ? 'ok' : 'refazer');
-  }
-  return r;
+async function situacaoControlador(f) {
+  const a = f.assinaturas.controlador;
+  if (!a) return 'falta';
+  return a.hash_conteudo === await hashDoPapel(montarConteudo(f), 'controlador') ? 'ok' : 'refazer';
 }
 
-const numeroOk = v => v === '' || v == null || Number(String(v).replace(',', '.')) >= 0;
+const numeroPositivo = v => Number(String(v ?? '').replace(',', '.')) > 0;
 
-function problemasDaEtapa(f, n) {
+/** O que falta na tela de Execução. */
+function problemasExecucao(f) {
   const d = f.dados, p = [];
-  if (n === 1) {
-    if (!d.cliente.nome.trim()) p.push('nome do cliente');
-    if (!d.cliente.ramo_atividade) p.push('ramo de atividade');
-    if (d.cliente.ramo_atividade === 'outro' && !d.cliente.ramo_atividade_outro.trim()) p.push('qual é o ramo "outro"');
-    if (!d.cliente.endereco.trim()) p.push('endereço');
-    if (!d.cliente.municipio.trim()) p.push('município');
-    if (!d.cliente.telefone.trim()) p.push('telefone de contato');
-  }
-  if (n === 2) {
-    if (!d.tipo_avaliacao) p.push('tipo de avaliação');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(d.data_avaliacao)) p.push('data da avaliação');
-  }
-  if (n === 3) {
-    if (!numeroOk(d.area_interna_m2)) p.push('área interna (m²) deve ser número');
-    if (!numeroOk(d.area_externa_m2)) p.push('área externa (m²) deve ser número');
-  }
-  if (n === 4) {
-    if (!d.avaliador.nome.trim()) p.push('nome do responsável pela avaliação');
-  }
-  if (n === 5 && !d.parecer.texto.trim()) p.push('parecer');
-  if (n === 6) {
-    d.produtos.forEach((it, i) => {
-      if (!it.produto_nome) p.push(`produto ${i + 1}: escolha o produto`);
-      if (!(Number(String(it.quantidade).replace(',', '.')) > 0)) p.push(`produto ${i + 1}: quantidade utilizada`);
-      if (!it.unidade_medida) p.push(`produto ${i + 1}: unidade`);
-    });
-    if (!d.mapeamento_iscas) p.push('mapeamento de iscas (sim ou não)');
-    if (d.mapeamento_iscas === 'sim' && !f.mapeamento) p.push('foto ou croqui do mapeamento de iscas');
-  }
-  if (n === 8) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(d.data_execucao)) p.push('data de execução');
-    if (!d.controlador.nome.trim()) p.push('nome do controlador de pragas');
-  }
+  const usados = d.produtos.filter(x => x.usado);
+  usados.forEach(it => {
+    const n = it.produto_nome || 'produto sem nome';
+    if (!it.produto_id) p.push('escolha o produto não previsto');
+    if (!numeroPositivo(it.quantidade)) p.push(`${n}: quantidade utilizada`);
+    if (!it.unidade_medida) p.push(`${n}: unidade`);
+    if (it.modo !== 'pronto_uso' && (!numeroPositivo(it.dose_produto) || !numeroPositivo(it.volume_calda))) p.push(`${n}: diluição`);
+    if (!s(it.concentracao_uso)) p.push(`${n}: concentração de uso`);
+    if (!it.confirmado) p.push(`${n}: confirmar a quantidade`);
+  });
+  if (!d.pragas.length && !s(d.pragas_outros) && !s(d.outras_especies)) p.push('pragas-alvo');
+  if (d.mapeamento_iscas === 'sim' && !f.mapeamento && !d.croqui_cadastro) p.push('foto do croqui do mapeamento de iscas');
   return p;
 }
 
@@ -201,48 +219,14 @@ function problemasDaEtapa(f, n) {
 
 let salvarTimer = null;
 async function salvar(f) { f.atualizado_em = new Date().toISOString(); await db.faesGravar(f); }
-function salvarDepois(f, indicador) {
+function salvarDepois(f, indicador, depois) {
   clearTimeout(salvarTimer);
   if (indicador) indicador.textContent = 'Salvando…';
   salvarTimer = setTimeout(async () => {
     await salvar(f);
     if (indicador) indicador.textContent = 'Salvo no celular ✓';
+    if (depois) depois();
   }, 350);
-}
-
-function lerCaminho(obj, caminho) { return caminho.split('.').reduce((o, k) => (o == null ? o : o[k]), obj); }
-function gravarCaminho(obj, caminho, valor) {
-  const ks = caminho.split('.'); const ult = ks.pop();
-  const alvo = ks.reduce((o, k) => o[k], obj); alvo[ult] = valor;
-}
-
-function chips(apoio, campo) {
-  const frases = (apoio.frases || []).filter(x => x.campo === campo);
-  if (!frases.length) return '';
-  return `<div class="chips" data-chips="${esc(campo)}">${frases.map(x => `<button type="button" class="chip" data-frase="${esc(x.texto)}">${esc(x.texto)}</button>`).join('')}</div>`;
-}
-
-function campoTexto(f, caminho, rotulo, { tipo = 'text', modo = '', ajuda = '', obrig = false } = {}) {
-  const v = lerCaminho(f.dados, caminho) ?? '';
-  return `<label class="campo"><span>${esc(rotulo)}${obrig ? ' *' : ''}</span>
-    ${ajuda ? `<small class="ajuda">${esc(ajuda)}</small>` : ''}
-    <input type="${tipo}" ${modo ? `inputmode="${modo}"` : ''} data-campo="${esc(caminho)}" value="${esc(v)}"></label>`;
-}
-
-function campoLongo(f, apoio, caminho, rotulo, ajudaChave) {
-  return `<label class="campo"><span>${esc(rotulo)}</span>
-    ${AJUDA[ajudaChave] ? `<small class="ajuda">${esc(AJUDA[ajudaChave])}</small>` : ''}
-    <textarea rows="5" data-campo="${esc(caminho)}">${esc(lerCaminho(f.dados, caminho))}</textarea></label>
-    ${chips(apoio, ajudaChave)}`;
-}
-
-function blocoAssinatura(f, papel, rotulo, situacao) {
-  const a = f.assinaturas[papel];
-  const sit = situacao[papel];
-  if (sit === 'ok') return `<div class="assinado ok">✓ ${esc(rotulo)} assinou: <strong>${esc(a.nome)}</strong> em ${esc(fmtDataHora(a.assinado_em))}
-    <button type="button" class="btn btn-pequeno btn-claro" data-assinar="${papel}">Assinar de novo</button></div>`;
-  return `${sit === 'refazer' ? '<div class="erro">Os dados mudaram depois desta assinatura. É preciso assinar de novo.</div>' : ''}
-    <button type="button" class="btn btn-gigante" data-assinar="${papel}">Assinar como ${esc(rotulo)}</button>`;
 }
 
 async function urlArquivo(id) {
@@ -250,107 +234,118 @@ async function urlArquivo(id) {
   return a ? URL.createObjectURL(a.blob) : '';
 }
 
-/** Desenha a FAES (rascunho: etapa atual; travada: leitura). */
-export async function telaFaes(app, faesId, etapa) {
+function passos(atual, f) {
+  const nomes = ['Cheguei', 'Execução', 'Assinaturas e Saí'];
+  return `<nav class="passos" aria-label="Passos da visita">${nomes.map((t, i) => {
+    const n = i + 1;
+    const feito = n === 1 || (n === 2 && f.tela === 'assinaturas') || f.status !== 'rascunho';
+    return `<span class="passo ${n === atual ? 'atual' : ''} ${feito && n !== atual ? 'feito' : ''}"><b>${feito && n !== atual ? '✓' : n}</b>${t}</span>`;
+  }).join('')}</nav>`;
+}
+
+function htmlProduto(it, i, apoio) {
+  const unidades = apoio.unidades_medida || ['ml', 'L', 'g', 'kg', 'un'];
+  const opt = (lista, v) => lista.map(u => `<option ${v === u ? 'selected' : ''}>${u}</option>`).join('');
+  if (!it.usado) {
+    return `<div class="item-produto nao-usado"><div class="linha-titulo"><span><s>${esc(it.produto_nome)}</s> — não usado</span>
+      <button type="button" class="btn btn-pequeno btn-claro" data-usar="${i}">Usei sim</button></div></div>`;
+  }
+  const escolher = !it.produto_id ? `<label class="campo"><span>Produto *</span><select data-escolher-produto="${i}"><option value="">Escolha…</option>
+    ${(apoio.produtos || []).map(p => `<option value="${esc(p.id)}">${esc(p.nome)}</option>`).join('')}</select></label>` : '';
+  const diluicao = it.modo === 'pronto_uso' ? 'Pronto uso (sem diluição)'
+    : (numeroPositivo(it.dose_produto) && numeroPositivo(it.volume_calda)
+      ? `${fmtNum(it.dose_produto)} ${esc(it.dose_unidade)} em ${fmtNum(it.volume_calda)} ${esc(it.calda_unidade)} de ${esc(it.diluente || 'água')}` : '<span class="falta">falta informar</span>');
+  return `<div class="item-produto ${it.confirmado ? 'confirmado' : ''}">
+    <div class="linha-titulo"><strong>${esc(it.produto_nome || 'Produto não previsto')}</strong>${it.previsto ? '' : '<span class="etiqueta">não previsto</span>'}</div>
+    ${escolher}
+    <p class="suave">${esc([it.ingrediente_ativo, it.grupo_quimico].filter(Boolean).join(' · ') || 'Ingrediente/grupo: completar no cadastro do produto')}</p>
+    <div class="prod-dados">
+      <div><span>Diluição</span><strong>${diluicao}</strong></div>
+      <div><span>Concentração de uso</span><strong>${it.concentracao_uso ? esc(it.concentracao_uso) : '<span class="falta">falta informar</span>'}</strong></div>
+      ${it.observacoes ? `<div class="largo"><span>Observações</span><strong>${esc(it.observacoes)}</strong></div>` : ''}
+      ${it.previsto ? `<div><span>Previsto</span><strong>${fmtNum(it.quantidade_prevista)} ${esc(it.unidade_medida)}</strong></div>` : ''}
+    </div>
+    <div class="duas-colunas">
+      <label class="campo"><span>Quantidade utilizada *</span><input inputmode="decimal" data-qtd="${i}" value="${esc(fmtNum(it.quantidade))}"></label>
+      <label class="campo"><span>Unidade *</span><select data-prod="${i}" data-chave="unidade_medida"><option value="">—</option>${opt(unidades, it.unidade_medida)}</select></label>
+    </div>
+    ${it.confirmado ? '<p class="confirmado-texto">✓ Quantidade confirmada</p>'
+      : `<button type="button" class="btn btn-verde" data-confirmar="${i}">Confirmar ${it.quantidade ? fmtNum(it.quantidade) + ' ' + esc(it.unidade_medida) : ''}</button>`}
+    <details ${it.produto_id && (!it.concentracao_uso || (it.modo !== 'pronto_uso' && !numeroPositivo(it.dose_produto))) ? 'open' : ''}>
+      <summary>Corrigir diluição, concentração ou observações</summary>
+      <div class="opcoes duas">
+        <label class="opcao"><input type="radio" name="modo${i}" data-prod="${i}" data-chave="modo" value="diluido" ${it.modo !== 'pronto_uso' ? 'checked' : ''}> Diluído</label>
+        <label class="opcao"><input type="radio" name="modo${i}" data-prod="${i}" data-chave="modo" value="pronto_uso" ${it.modo === 'pronto_uso' ? 'checked' : ''}> Pronto uso</label>
+      </div>
+      ${it.modo !== 'pronto_uso' ? `<div class="duas-colunas">
+        <label class="campo"><span>Produto</span><input inputmode="decimal" data-prod="${i}" data-chave="dose_produto" value="${esc(fmtNum(it.dose_produto))}"></label>
+        <label class="campo"><span>Unidade</span><select data-prod="${i}" data-chave="dose_unidade">${opt(UNIDADES_DOSE, it.dose_unidade)}</select></label>
+        <label class="campo"><span>Em (calda)</span><input inputmode="decimal" data-prod="${i}" data-chave="volume_calda" value="${esc(fmtNum(it.volume_calda))}"></label>
+        <label class="campo"><span>Unidade</span><select data-prod="${i}" data-chave="calda_unidade">${opt(UNIDADES_CALDA, it.calda_unidade)}</select></label>
+      </div>
+      <label class="campo"><span>Diluente</span><input data-prod="${i}" data-chave="diluente" value="${esc(it.diluente)}"></label>` : ''}
+      <label class="campo"><span>Concentração de uso${it.concentracao_calculada === 'sim' ? ' (calculada)' : ''}</span>
+        ${it.concentracao_calculada === 'sim' ? `<strong>${esc(it.concentracao_uso)}</strong> <small class="ajuda">Calculada: concentração do produto ${esc(it.concentracao_produto)} × diluição.</small>`
+          : `<input data-prod="${i}" data-chave="concentracao_uso" value="${esc(it.concentracao_uso)}" placeholder="ex.: 0,0625%">
+             <small class="ajuda">O cadastro deste produto não tem a concentração: digite a concentração de uso.</small>`}</label>
+      <label class="campo"><span>Observações</span><textarea rows="2" data-prod="${i}" data-chave="observacoes">${esc(it.observacoes)}</textarea></label>
+      <label class="campo"><span>Praga alvo</span><input data-prod="${i}" data-chave="praga_alvo" value="${esc(it.praga_alvo)}"></label>
+      <button type="button" class="btn btn-pequeno btn-claro" data-nao-usei="${i}">Não usei este produto</button>
+    </details>
+  </div>`;
+}
+
+/** Desenha a FAES: tela 'execucao' ou 'assinaturas' (rascunho) ou leitura (travada). */
+export async function telaFaes(app, faesId, tela) {
   const f = await db.faesObter(faesId);
   if (!f) return app.voltar();
-  const apoio = app.estado.apoio || { produtos: [], pragas: [], frases: [], modelos_parecer: [], tipos_servico: [], textos: {}, unidades_medida: ['ml', 'L', 'g', 'kg', 'un'] };
+  const apoio = app.estado.apoio || { produtos: [], pragas: [], textos: {}, unidades_medida: ['ml', 'L', 'g', 'kg', 'un'] };
   if (f.status !== 'rascunho') return telaFaesTravada(app, f, apoio);
-  if (etapa) { f.etapa = etapa; await salvar(f); }
-  const n = f.etapa || 1;
-  const situacao = await situacaoAssinaturas(f);
-  const d = f.dados;
-  const problemas = problemasDaEtapa(f, n);
+  if (tela && tela !== f.tela) { f.tela = tela; await salvar(f); }
+  return f.tela === 'assinaturas' ? telaAssinaturas(app, f, apoio) : telaExecucao(app, f, apoio);
+}
 
-  let corpo = '';
-  if (n === 1) {
-    corpo = `<h2>1. Dados do cliente</h2>
-      ${campoTexto(f, 'cliente.nome', 'Nome da empresa / cliente', { obrig: true })}
-      <label class="campo"><span>Ramo de atividade *</span>
-        <select data-campo="cliente.ramo_atividade"><option value="">Escolha…</option>
-          ${Object.entries(RAMOS).map(([k, v]) => `<option value="${k}" ${d.cliente.ramo_atividade === k ? 'selected' : ''}>${v}</option>`).join('')}
-        </select></label>
-      ${d.cliente.ramo_atividade === 'outro' ? campoTexto(f, 'cliente.ramo_atividade_outro', 'Qual?', { obrig: true }) : ''}
-      ${campoTexto(f, 'cliente.endereco', 'Endereço completo', { obrig: true })}
-      ${campoTexto(f, 'cliente.municipio', 'Município', { obrig: true })}
-      ${campoTexto(f, 'cliente.telefone', 'Telefone de contato', { tipo: 'tel', obrig: true })}`;
-  } else if (n === 2) {
-    corpo = `<h2>2. Tipo de avaliação</h2>
-      <p class="suave">Preenchido pelo controlador ou RT.</p>
-      <div class="opcoes">${Object.entries(TIPOS).map(([k, v]) => `
-        <label class="opcao"><input type="radio" name="tipo" data-campo="tipo_avaliacao" value="${k}" ${d.tipo_avaliacao === k ? 'checked' : ''}> ${v}</label>`).join('')}</div>
-      ${campoTexto(f, 'data_avaliacao', 'Data da avaliação', { tipo: 'date', obrig: true })}`;
-  } else if (n === 3) {
-    corpo = `<h2>3. Caracterização do local</h2>
-      ${campoLongo(f, apoio, 'area_interna_descricao', 'Descrição da área interna', 'area_interna_descricao')}
-      ${campoTexto(f, 'area_interna_m2', 'Área interna (m²)', { modo: 'decimal' })}
-      ${campoLongo(f, apoio, 'area_externa_descricao', 'Descrição da área externa', 'area_externa_descricao')}
-      ${campoTexto(f, 'area_externa_m2', 'Área externa (m²)', { modo: 'decimal' })}
-      ${campoLongo(f, apoio, 'areas_vicinais', 'Características das áreas vicinais e do entorno', 'areas_vicinais')}`;
-  } else if (n === 4) {
-    const grupos = { artropode: 'Artrópodes', roedor: 'Roedores', outras: 'Outras espécies' };
-    const pragasFaes = (apoio.pragas || []).filter(p => p.mostrar_na_faes === 'sim');
-    const extras = (apoio.pragas || []).filter(p => p.mostrar_na_faes !== 'sim');
-    const caixa = p => `<label class="opcao"><input type="checkbox" data-praga="${esc(p.nome)}" ${d.pragas.includes(p.nome) ? 'checked' : ''}>
-      ${esc(p.nome)}${p.nome_cientifico ? ` <em>(${esc(p.nome_cientifico)})</em>` : ''}</label>`;
-    corpo = `<h2>4. Vetores e pragas encontrados na inspeção</h2>
-      ${Object.entries(grupos).map(([g, t]) => `<h3>${t}</h3><div class="opcoes">${pragasFaes.filter(p => p.grupo === g).map(caixa).join('')}</div>`).join('')}
-      ${extras.length ? `<details><summary>Mais pragas</summary><div class="opcoes">${extras.map(caixa).join('')}</div></details>` : ''}
-      ${campoTexto(f, 'pragas_outros', 'Outros artrópodes (quais?)')}
-      ${campoTexto(f, 'outras_especies', 'Outras espécies de interesse à saúde (quais?)')}
-      <h3>Responsável pela avaliação prévia</h3>
-      ${campoTexto(f, 'avaliador.nome', 'Nome', { obrig: true })}
-      ${campoTexto(f, 'avaliador.funcao', 'Função')}
-      ${blocoAssinatura(f, 'avaliador', 'avaliador', situacao)}`;
-  } else if (n === 5) {
-    const modelos = apoio.modelos_parecer || [];
-    const rt = apoio.rt;
-    const alterado = !d.parecer.modelo_id || d.parecer.texto.trim() !== d.parecer.texto_modelo.trim();
-    corpo = `<h2>5. Parecer do Responsável Técnico</h2>
-      <p class="suave">${rt ? `RT: <strong>${esc(rt.nome)}</strong>${rt.registro_conselho ? ' — ' + esc(rt.registro_conselho) : ''}` : 'RT ainda não cadastrado no sistema.'}</p>
-      ${modelos.length ? `<label class="campo"><span>Modelo de parecer</span>
-        <select data-modelo><option value="">Sem modelo (escrever)</option>
-        ${modelos.map(m => `<option value="${esc(m.id)}" ${d.parecer.modelo_id === m.id ? 'selected' : ''}>${esc(m.titulo)}${m.aprovado ? ' ✓ aprovado pelo RT' : ''}</option>`).join('')}
-        </select></label>` : '<p class="suave">Nenhum modelo de parecer cadastrado ainda: escreva o parecer abaixo.</p>'}
-      ${campoLongo(f, apoio, 'parecer.texto', 'Parecer', 'parecer_rt')}
-      <div class="${alterado ? 'aviso-laranja' : 'assinado ok'}">${alterado
-        ? 'Este parecer não é um modelo aprovado pelo RT (ou foi alterado): a FAES ficará aguardando a aprovação do RT no escritório.'
-        : '✓ Parecer de modelo aprovado pelo RT.'}</div>
-      ${apoio.textos && apoio.textos.observacao_fixa ? `<p class="suave"><em>${esc(apoio.textos.observacao_fixa)}</em></p>` : ''}`;
-  } else if (n === 6) {
-    const opcoesProd = sel => (apoio.produtos || []).map(p => `<option value="${esc(p.id)}" ${sel === p.id ? 'selected' : ''}>${esc(p.nome)}</option>`).join('');
-    corpo = `<h2>6. Execução do serviço — produtos</h2>
-      ${d.produtos.map((it, i) => {
-        const prod = (apoio.produtos || []).find(p => p.id === it.produto_id);
-        return `<div class="item-produto">
-          <div class="linha-titulo"><strong>Produto ${i + 1}</strong><button type="button" class="btn btn-pequeno btn-claro" data-remover-produto="${i}">Remover</button></div>
-          <label class="campo"><span>Produto *</span><select data-produto="${i}"><option value="">Escolha…</option>${opcoesProd(it.produto_id)}</select></label>
-          ${prod && prod.status_cadastro !== 'completo' ? '<p class="aviso-laranja">Cadastro deste produto incompleto no escritório (ingrediente/registro). Pode usar normalmente.</p>' : ''}
-          <p class="suave">Ingrediente ativo: ${esc(it.ingrediente_ativo || '—')} · Grupo químico: ${esc(it.grupo_quimico || '—')}</p>
-          ${campoTexto(f, `produtos.${i}.praga_alvo`, 'Praga alvo')}
-          ${campoTexto(f, `produtos.${i}.prazo_assistencia_dias`, 'Prazo de assistência (dias)', { modo: 'numeric' })}
-          ${campoTexto(f, `produtos.${i}.concentracao_uso`, 'Concentração de uso (% após diluição)')}
-          ${campoTexto(f, `produtos.${i}.observacoes_diluicao`, 'Observações (diluição)', { ajuda: 'Ex.: uso de 80 ml do produto em 10 litros de água' })}
-          <div class="duas-colunas">
-            ${campoTexto(f, `produtos.${i}.quantidade`, 'Quantidade utilizada', { modo: 'decimal', obrig: true })}
-            <label class="campo"><span>Unidade *</span><select data-campo="produtos.${i}.unidade_medida"><option value="">—</option>
-              ${(apoio.unidades_medida || []).map(u => `<option ${it.unidade_medida === u ? 'selected' : ''}>${u}</option>`).join('')}</select></label>
-          </div>
-        </div>`;
-      }).join('')}
-      <button type="button" class="btn btn-claro" data-adicionar-produto>+ Adicionar produto</button>
-      <h3>Mapeamento de iscas</h3>
-      <div class="opcoes">
-        <label class="opcao"><input type="radio" name="mapa" data-campo="mapeamento_iscas" value="sim" ${d.mapeamento_iscas === 'sim' ? 'checked' : ''}> Sim</label>
-        <label class="opcao"><input type="radio" name="mapa" data-campo="mapeamento_iscas" value="nao" ${d.mapeamento_iscas === 'nao' ? 'checked' : ''}> Não</label>
-      </div>
-      ${d.mapeamento_iscas === 'sim' ? `<div class="bloco-mapa">
-        ${f.mapeamento ? `<img class="miniatura" alt="Mapeamento de iscas" data-img="${esc(f.mapeamento.id)}">` : '<p class="aviso-laranja">Obrigatório: foto do layout do mapeamento (ou do croqui desenhado no papel).</p>'}
-        <button type="button" class="btn btn-claro" data-foto-mapa>${f.mapeamento ? 'Trocar foto do mapeamento' : 'Fotografar mapeamento / croqui'}</button></div>` : ''}`;
-  } else if (n === 7) {
-    const max = Number((apoio.textos && apoio.textos.fotos_max) || 8);
-    corpo = `<h2>Fotos do atendimento</h2>
-      <p class="suave">${f.fotos.length} de ${max} fotos. Elas são reduzidas no celular antes de enviar.</p>
+async function telaExecucao(app, f, apoio) {
+  const d = f.dados;
+  const max = Number((apoio.textos && apoio.textos.fotos_max) || 8);
+  const naoConfirmados = d.produtos.filter(x => x.usado && !x.confirmado && x.produto_id && numeroPositivo(x.quantidade));
+  const grupos = { artropode: 'Artrópodes', roedor: 'Roedores', outras: 'Outras espécies' };
+  const pragasFaes = (apoio.pragas || []).filter(p => p.mostrar_na_faes === 'sim');
+  const caixa = p => `<label class="opcao"><input type="checkbox" data-praga="${esc(p.nome)}" ${d.pragas.includes(p.nome) ? 'checked' : ''}> ${esc(p.nome)}</label>`;
+  const alteradas = !mesmaLista(d.pragas, d.pragas_previstas);
+
+  app.$app.innerHTML = `
+    <header class="topo">
+      <button class="voltar" id="btn-voltar" type="button">‹ OS</button>
+      <h1>Execução</h1>
+      <span class="salvo" id="salvo">Salvo no celular ✓</span>
+    </header>
+    ${passos(2, f)}
+    <section class="bloco faes-form">
+      <h2>Produtos utilizados</h2>
+      <p class="suave">Confira cada produto: confirme a quantidade prevista ou corrija com a quantidade que usou. Ela vai para a FAES e para o estoque.</p>
+      ${naoConfirmados.length > 1 ? `<button type="button" class="btn btn-verde" data-confirmar-todos>Confirmar as ${naoConfirmados.length} quantidades previstas</button>` : ''}
+      ${d.produtos.map((it, i) => htmlProduto(it, i, apoio)).join('') || '<p class="suave">Nenhum produto previsto nesta OS.</p>'}
+      <button type="button" class="btn btn-claro" data-adicionar-produto>+ Produto não previsto</button>
+    </section>
+    <section class="bloco faes-form">
+      <details ${alteradas ? 'open' : ''}><summary><strong>Pragas-alvo:</strong> ${esc([...d.pragas, d.pragas_outros, d.outras_especies].filter(Boolean).join(', ') || '—')}
+        <span class="link">corrigir</span>${alteradas ? ' <span class="etiqueta pend">alteradas no local</span>' : ''}</summary>
+        ${Object.entries(grupos).map(([g, t]) => `<h3>${t}</h3><div class="opcoes">${pragasFaes.filter(p => p.grupo === g).map(caixa).join('')}</div>`).join('')}
+        <label class="campo"><span>Outros artrópodes</span><input data-campo="pragas_outros" value="${esc(d.pragas_outros)}"></label>
+        <label class="campo"><span>Outras espécies de interesse à saúde</span><input data-campo="outras_especies" value="${esc(d.outras_especies)}"></label>
+      </details>
+    </section>
+    ${d.mapeamento_iscas === 'sim' ? `<section class="bloco faes-form"><h2>Mapeamento de iscas</h2>
+      ${f.mapeamento ? `<img class="miniatura" alt="Croqui novo" data-img="${esc(f.mapeamento.id)}"><p class="suave">Croqui novo fotografado hoje (vai no lugar do cadastrado).</p>
+          ${d.croqui_cadastro ? '<button type="button" class="btn btn-pequeno btn-claro" data-usar-cadastro>Voltar a usar o croqui do cadastro</button>' : ''}`
+        : d.croqui_cadastro ? `<p class="assinado ok">✓ Croqui do cadastro do endereço (de ${esc(fmtData(String(d.croqui_cadastro.atualizado_em || '').slice(0, 10)))}) vai na FAES.</p>`
+          : '<p class="aviso-laranja">Este endereço não tem croqui cadastrado: fotografe o layout do mapeamento.</p>'}
+      <button type="button" class="btn btn-claro" data-foto-mapa>${d.croqui_cadastro && !f.mapeamento ? 'O layout mudou? Fotografar croqui novo' : 'Fotografar croqui'}</button>
+    </section>` : ''}
+    <section class="bloco faes-form">
+      <h2>Fotos</h2>
+      <p class="suave">${f.fotos.length} de ${max}. São reduzidas no celular antes de enviar.</p>
       ${f.fotos.map((x, i) => `<div class="item-foto">
         <img class="miniatura" alt="Foto ${i + 1}" data-img="${esc(x.arquivo_id)}">
         <div class="item-foto-campos">
@@ -358,103 +353,76 @@ export async function telaFaes(app, faesId, etapa) {
           <label class="campo"><span>Legenda</span><input data-foto-legenda="${i}" value="${esc(x.legenda)}"></label>
           <button type="button" class="btn btn-pequeno btn-claro" data-remover-foto="${i}">Excluir foto</button>
         </div></div>`).join('')}
-      ${f.fotos.length < max ? '<button type="button" class="btn btn-gigante" data-tirar-foto>Tirar foto</button>' : ''}`;
-  } else if (n === 8) {
-    corpo = await htmlRevisao(f, apoio, { rascunho: true }) + `
-      <section class="bloco-assinar">
-        <h2>7. Comprovante de execução do serviço</h2>
-        ${campoTexto(f, 'data_execucao', 'Data de execução', { tipo: 'date', obrig: true })}
-        ${campoTexto(f, 'controlador.nome', 'Controlador de pragas (nome)', { obrig: true })}
-        ${blocoAssinatura(f, 'controlador', 'controlador de pragas', situacao)}
-        <h3>Cliente</h3>
-        <p class="declaracao">${esc((apoio.textos && apoio.textos.declaracao_cliente) || '')}</p>
-        <button type="button" class="btn btn-verde btn-gigante" data-finalizar>Cliente leu: colher assinatura e travar</button>
-        <p class="suave">Depois da assinatura do cliente a FAES fica travada. Correção só por FAES de retificação.</p>
-      </section>`;
-  }
-
-  app.$app.innerHTML = `
-    <header class="topo">
-      <button class="voltar" id="btn-voltar" type="button">‹ OS</button>
-      <h1>FAES nº ${esc(f.numero_formatado)}</h1>
-      <span class="salvo" id="salvo">Salvo no celular ✓</span>
-    </header>
-    <nav class="etapas" aria-label="Etapas da FAES">
-      <div class="barra"><div style="width:${Math.round((n / ETAPAS.length) * 100)}%"></div></div>
-      <div class="etapas-lista">${ETAPAS.map((t, i) => {
-        const ok = problemasDaEtapa(f, i + 1).length === 0 && (i + 1 !== 4 || situacao.avaliador === 'ok')
-          && (i + 1 !== 8 || situacao.controlador === 'ok');
-        return `<button type="button" class="etapa ${i + 1 === n ? 'atual' : ''} ${ok ? 'feita' : ''}" data-etapa="${i + 1}" aria-label="Etapa ${i + 1}: ${t}">${i + 1}</button>`;
-      }).join('')}</div>
-      <p class="etapa-nome">Etapa ${n} de ${ETAPAS.length}: ${ETAPAS[n - 1]}</p>
-    </nav>
-    <section class="bloco faes-form">${corpo}
-      ${problemas.length && n !== 8 ? `<p class="aviso-laranja">Falta nesta etapa: ${esc(problemas.join(', '))}.</p>` : ''}
+      ${f.fotos.length < max ? '<button type="button" class="btn btn-gigante" data-tirar-foto>Tirar foto</button>' : ''}
     </section>
-    <div class="navegacao">
-      ${n > 1 ? '<button type="button" class="btn btn-claro" data-ir="-1">‹ Anterior</button>' : '<span></span>'}
-      ${n < ETAPAS.length ? '<button type="button" class="btn" data-ir="1">Próximo ›</button>' : ''}
-    </div>`;
+    <section class="bloco faes-form">
+      <label class="campo"><span>Observação (opcional)</span><textarea rows="3" data-campo="observacao_tecnico" placeholder="Algo que o escritório ou o cliente precisa saber">${esc(d.observacao_tecnico)}</textarea></label>
+    </section>
+    <div class="navegacao um"><button type="button" class="btn btn-gigante" data-ir-assinaturas>Ir para assinaturas ›</button></div>`;
 
-  // Miniaturas
   app.$app.querySelectorAll('img[data-img]').forEach(async img => { img.src = await urlArquivo(img.dataset.img); });
-
   const indicador = document.getElementById('salvo');
-  const redesenhar = () => telaFaes(app, f.id);
-  document.getElementById('btn-voltar').onclick = () => app.voltar(f.os_id);
+  // Sempre grava o que está pendente ANTES de redesenhar (senão a tela relê do celular um valor antigo)
+  const salvarJa = async () => { clearTimeout(salvarTimer); await salvar(f); };
+  const redesenhar = async () => { await salvarJa(); await telaFaes(app, f.id); };
+  document.getElementById('btn-voltar').onclick = async () => { await salvarJa(); app.voltar(f.os_id); };
 
-  // Campos simples: salvam a cada digitação
-  app.$app.querySelectorAll('[data-campo]').forEach(el => {
-    const evento = (el.type === 'radio' || el.tagName === 'SELECT') ? 'change' : 'input';
-    el.addEventListener(evento, async () => {
-      gravarCaminho(f.dados, el.dataset.campo, el.value);
-      salvarDepois(f, indicador);
-      if (el.type === 'radio' || el.tagName === 'SELECT') { await salvar(f); redesenhar(); }
-    });
-  });
-  app.$app.querySelectorAll('[data-praga]').forEach(el => el.addEventListener('change', async () => {
-    const nome = el.dataset.praga;
-    f.dados.pragas = el.checked ? [...new Set([...f.dados.pragas, nome])] : f.dados.pragas.filter(p => p !== nome);
-    await salvar(f); redesenhar();
-  }));
-  app.$app.querySelectorAll('.chip').forEach(b => b.addEventListener('click', async () => {
-    const campo = b.closest('[data-chips]').dataset.chips;
-    const caminho = campo === 'parecer_rt' ? 'parecer.texto' : campo;
-    const atual = lerCaminho(f.dados, caminho) || '';
-    gravarCaminho(f.dados, caminho, (atual.trim() ? atual.trim() + (campo === 'parecer_rt' ? '\n' : ' ') : '') + b.dataset.frase);
-    await salvar(f); redesenhar();
-  }));
-  const selModelo = app.$app.querySelector('[data-modelo]');
-  if (selModelo) selModelo.addEventListener('change', async () => {
-    const m = (apoio.modelos_parecer || []).find(x => x.id === selModelo.value);
-    if (f.dados.parecer.texto.trim() && !confirm('Trocar o texto do parecer pelo do modelo?')) { redesenhar(); return; }
-    f.dados.parecer = m ? { modelo_id: m.id, texto: m.texto, texto_modelo: m.texto } : { modelo_id: '', texto: f.dados.parecer.texto, texto_modelo: '' };
-    await salvar(f); redesenhar();
-  });
+  app.$app.querySelectorAll('[data-campo]').forEach(el => el.addEventListener('input', () => { d[el.dataset.campo] = el.value; salvarDepois(f, indicador); }));
 
   // Produtos
-  const adicionar = app.$app.querySelector('[data-adicionar-produto]');
-  if (adicionar) adicionar.onclick = async () => {
-    f.dados.produtos.push({ produto_id: '', produto_nome: '', ingrediente_ativo: '', grupo_quimico: '', praga_alvo: '', prazo_assistencia_dias: f.garantia_padrao || '',
-      concentracao_uso: '', observacoes_diluicao: '', quantidade: '', unidade_medida: '' });
+  app.$app.querySelectorAll('[data-qtd]').forEach(el => el.addEventListener('input', () => {
+    const it = d.produtos[Number(el.dataset.qtd)];
+    it.quantidade = el.value.replace(',', '.');
+    it.confirmado = numeroPositivo(it.quantidade); // corrigir = confirmar com o valor digitado
+    salvarDepois(f, indicador);
+  }));
+  app.$app.querySelectorAll('[data-qtd]').forEach(el => el.addEventListener('change', redesenhar));
+  app.$app.querySelectorAll('[data-prod]').forEach(el => {
+    const ehTexto = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && el.type !== 'radio');
+    el.addEventListener(ehTexto ? 'input' : 'change', () => {
+      const it = d.produtos[Number(el.dataset.prod)];
+      it[el.dataset.chave] = el.value;
+      recalcular(it);
+      if (ehTexto) salvarDepois(f, indicador); else redesenhar();
+    });
+    if (ehTexto) el.addEventListener('change', redesenhar);
+  });
+  app.$app.querySelectorAll('[data-confirmar]').forEach(b => b.onclick = async () => {
+    const it = d.produtos[Number(b.dataset.confirmar)];
+    if (!numeroPositivo(it.quantidade) || !it.unidade_medida) { alert('Informe a quantidade utilizada e a unidade.'); return; }
+    it.confirmado = true; await salvar(f); redesenhar();
+  });
+  const todos = app.$app.querySelector('[data-confirmar-todos]');
+  if (todos) todos.onclick = async () => {
+    if (!confirm('Confirmar que usou exatamente as quantidades previstas de todos os produtos?')) return;
+    d.produtos.forEach(it => { if (it.usado && it.produto_id && numeroPositivo(it.quantidade) && it.unidade_medida) it.confirmado = true; });
     await salvar(f); redesenhar();
   };
-  app.$app.querySelectorAll('[data-produto]').forEach(sel => sel.addEventListener('change', async () => {
-    const i = Number(sel.dataset.produto);
-    const p = (apoio.produtos || []).find(x => x.id === sel.value) || {};
-    Object.assign(f.dados.produtos[i], {
-      produto_id: p.id || '', produto_nome: p.nome || '', ingrediente_ativo: p.ingrediente_ativo || '', grupo_quimico: p.grupo_quimico || '',
-      praga_alvo: f.dados.produtos[i].praga_alvo || p.praga_alvo || '', unidade_medida: p.unidade_medida || f.dados.produtos[i].unidade_medida
-    });
-    await salvar(f); redesenhar();
-  }));
-  app.$app.querySelectorAll('[data-remover-produto]').forEach(b => b.onclick = async () => {
-    if (!confirm('Remover este produto da FAES?')) return;
-    f.dados.produtos.splice(Number(b.dataset.removerProduto), 1);
+  app.$app.querySelectorAll('[data-nao-usei]').forEach(b => b.onclick = async () => {
+    const i = Number(b.dataset.naoUsei);
+    if (!d.produtos[i].previsto) { d.produtos.splice(i, 1); }
+    else if (confirm('Este produto não foi usado? Ele sai da FAES e do estoque.')) { d.produtos[i].usado = false; d.produtos[i].confirmado = false; }
     await salvar(f); redesenhar();
   });
+  app.$app.querySelectorAll('[data-usar]').forEach(b => b.onclick = async () => { d.produtos[Number(b.dataset.usar)].usado = true; await salvar(f); redesenhar(); });
+  const adicionar = app.$app.querySelector('[data-adicionar-produto]');
+  if (adicionar) adicionar.onclick = async () => { d.produtos.push(novoProduto({}, {})); await salvar(f); redesenhar(); };
+  app.$app.querySelectorAll('[data-escolher-produto]').forEach(sel => sel.addEventListener('change', async () => {
+    const i = Number(sel.dataset.escolherProduto);
+    const p = (apoio.produtos || []).find(x => x.id === sel.value);
+    if (!p) return;
+    d.produtos[i] = novoProduto(p, { praga_alvo: p.praga_alvo, unidade_medida: p.unidade_medida, prazo_assistencia_dias: (d.produtos.find(x => x.prazo_assistencia_dias) || {}).prazo_assistencia_dias });
+    await salvar(f); redesenhar();
+  }));
 
-  // Fotos
+  // Pragas
+  app.$app.querySelectorAll('[data-praga]').forEach(el => el.addEventListener('change', async () => {
+    const nome = el.dataset.praga;
+    d.pragas = el.checked ? [...new Set([...d.pragas, nome])] : d.pragas.filter(p => p !== nome);
+    await salvar(f); redesenhar();
+  }));
+
+  // Fotos e croqui
   async function guardarFoto() {
     const arq = await escolherFoto();
     if (!arq) return null;
@@ -487,12 +455,10 @@ export async function telaFaes(app, faesId, etapa) {
       await salvar(f); redesenhar();
     } catch (e) { app.avisar('Erro na foto: ' + e.message); }
   };
-  app.$app.querySelectorAll('[data-foto-momento]').forEach(sel => sel.addEventListener('change', () => {
-    f.fotos[Number(sel.dataset.fotoMomento)].momento = sel.value; salvarDepois(f, indicador);
-  }));
-  app.$app.querySelectorAll('[data-foto-legenda]').forEach(inp => inp.addEventListener('input', () => {
-    f.fotos[Number(inp.dataset.fotoLegenda)].legenda = inp.value; salvarDepois(f, indicador);
-  }));
+  const usarCad = app.$app.querySelector('[data-usar-cadastro]');
+  if (usarCad) usarCad.onclick = async () => { await db.arquivoApagar(f.mapeamento.id); f.mapeamento = null; await salvar(f); redesenhar(); };
+  app.$app.querySelectorAll('[data-foto-momento]').forEach(sel => sel.addEventListener('change', () => { f.fotos[Number(sel.dataset.fotoMomento)].momento = sel.value; salvarDepois(f, indicador); }));
+  app.$app.querySelectorAll('[data-foto-legenda]').forEach(inp => inp.addEventListener('input', () => { f.fotos[Number(inp.dataset.fotoLegenda)].legenda = inp.value; salvarDepois(f, indicador); }));
   app.$app.querySelectorAll('[data-remover-foto]').forEach(b => b.onclick = async () => {
     if (!confirm('Excluir esta foto?')) return;
     const [x] = f.fotos.splice(Number(b.dataset.removerFoto), 1);
@@ -500,27 +466,71 @@ export async function telaFaes(app, faesId, etapa) {
     await salvar(f); redesenhar();
   });
 
-  // Assinaturas do avaliador e do controlador
-  app.$app.querySelectorAll('[data-assinar]').forEach(b => b.onclick = async () => {
-    const papel = b.dataset.assinar;
-    const pend = problemasDaEtapa(f, papel === 'avaliador' ? 4 : 8);
-    if (papel === 'avaliador') for (const e of [1, 2, 3]) pend.push(...problemasDaEtapa(f, e));
-    if (pend.length) { alert('Antes de assinar, complete: ' + pend.join(', ') + '.'); return; }
-    const nomePadrao = papel === 'avaliador' ? f.dados.avaliador.nome : f.dados.controlador.nome;
-    const r = await pedirAssinatura({ titulo: papel === 'avaliador' ? 'Assinatura do responsável pela avaliação' : 'Assinatura do controlador de pragas', nome: nomePadrao });
-    if (!r) return;
-    if (papel === 'avaliador') f.dados.avaliador.nome = r.nome; else f.dados.controlador.nome = r.nome;
-    await registrarAssinatura(app, f, papel, r);
-    redesenhar();
-  });
+  app.$app.querySelector('[data-ir-assinaturas]').onclick = async () => {
+    clearTimeout(salvarTimer); await salvar(f);
+    const pend = problemasExecucao(f);
+    if (pend.length) { alert('Antes das assinaturas, falta:\n\n• ' + pend.join('\n• ')); return; }
+    await telaFaes(app, f.id, 'assinaturas'); window.scrollTo(0, 0);
+  };
+}
 
-  // Finalizar (assinatura do cliente + trava)
+async function telaAssinaturas(app, f, apoio) {
+  const d = f.dados;
+  const pend = problemasExecucao(f);
+  if (pend.length) return telaFaes(app, f.id, 'execucao');
+  const sit = await situacaoControlador(f);
+  const c = montarConteudo(f);
+  app.$app.innerHTML = `
+    <header class="topo">
+      <button class="voltar" id="btn-voltar" type="button">‹ OS</button>
+      <h1>Assinaturas e Saí</h1>
+    </header>
+    ${passos(3, f)}
+    <section class="bloco">
+      <h2>Resumo para o cliente</h2>
+      <div class="rev-linha"><span>Cliente</span><strong>${esc(c.cliente.nome)}</strong></div>
+      <div class="rev-linha"><span>Data de execução</span><strong>${esc(fmtData(c.data_execucao))}</strong></div>
+      <div class="rev-linha"><span>Pragas-alvo</span><strong>${esc([...c.pragas, c.pragas_outros, c.outras_especies].filter(Boolean).join(', '))}</strong></div>
+      ${c.produtos.map(p => `<div class="rev-produto"><strong>${esc(p.produto_nome)}</strong>
+        <span>${esc(p.observacoes_diluicao)}</span>
+        <span>Concentração de uso: <b>${esc(p.concentracao_uso)}</b></span>
+        <span class="qtd">Quantidade utilizada: ${esc(fmtNum(p.quantidade))} ${esc(p.unidade_medida)}</span></div>`).join('') || '<p>Nenhum produto aplicado.</p>'}
+      <div class="rev-linha"><span>Fotos</span><strong>${c.fotos.length}</strong></div>
+      ${c.observacao_tecnico ? `<div class="rev-texto"><span>Observação do técnico</span><p>${esc(c.observacao_tecnico)}</p></div>` : ''}
+      <details class="faes-completa"><summary>Ver FAES completa</summary>${await htmlRevisao(c, apoio)}</details>
+      <button type="button" class="btn btn-pequeno btn-claro" data-voltar-execucao>‹ Corrigir a execução</button>
+    </section>
+    <section class="bloco bloco-assinar">
+      <h2>Controlador de pragas</h2>
+      <p>${esc(d.controlador.nome)}</p>
+      ${sit === 'ok' ? `<div class="assinado ok">✓ Assinado em ${esc(fmtDataHora(f.assinaturas.controlador.assinado_em))}
+          <button type="button" class="btn btn-pequeno btn-claro" data-assinar>Assinar de novo</button></div>`
+        : `${sit === 'refazer' ? '<div class="erro">Os dados mudaram depois da sua assinatura. Assine de novo.</div>' : ''}
+          <button type="button" class="btn btn-gigante" data-assinar>Assinar como controlador</button>`}
+      <h2>Cliente</h2>
+      <p class="declaracao">${esc((apoio.textos && apoio.textos.declaracao_cliente) || '')}</p>
+      <button type="button" class="btn btn-verde btn-gigante" data-finalizar ${sit === 'ok' ? '' : 'disabled'}>Cliente: assinar e gerar FAES</button>
+      <p class="suave">${sit === 'ok' ? 'Depois da assinatura do cliente a FAES fica travada e a saída é registrada.' : 'Primeiro o controlador assina.'}</p>
+    </section>`;
+
+  document.getElementById('btn-voltar').onclick = () => app.voltar(f.os_id);
+  app.$app.querySelector('[data-voltar-execucao]').onclick = async () => { await telaFaes(app, f.id, 'execucao'); window.scrollTo(0, 0); };
+  app.$app.querySelector('[data-assinar]').onclick = async () => {
+    if (!f.numero) {
+      const numero = await usarNumero(app.estado.sessao.usuario.id);
+      if (!numero) { alert('Sem números de FAES reservados neste celular. Conecte-se à internet uma vez e toque em Atualizar.'); return; }
+      const digitos = Number((apoio.textos && apoio.textos.digitos) || 4);
+      f.numero = String(numero); f.numero_formatado = String(numero).padStart(digitos, '0');
+      await salvar(f);
+    }
+    const r = await pedirAssinatura({ titulo: `Assinatura do controlador de pragas — FAES nº ${f.numero_formatado}`, nome: d.controlador.nome });
+    if (!r) return;
+    d.controlador.nome = r.nome;
+    await registrarAssinatura(app, f, 'controlador', r);
+    telaFaes(app, f.id);
+  };
   const fin = app.$app.querySelector('[data-finalizar]');
   if (fin) fin.onclick = () => finalizar(app, f, apoio);
-
-  // Navegação
-  app.$app.querySelectorAll('[data-etapa]').forEach(b => b.onclick = () => { telaFaes(app, f.id, Number(b.dataset.etapa)); window.scrollTo(0, 0); });
-  app.$app.querySelectorAll('[data-ir]').forEach(b => b.onclick = () => { telaFaes(app, f.id, n + Number(b.dataset.ir)); window.scrollTo(0, 0); });
 }
 
 async function registrarAssinatura(app, f, papel, r) {
@@ -529,23 +539,19 @@ async function registrarAssinatura(app, f, papel, r) {
   const hashArquivo = await sha256Bytes(r.blob);
   await db.arquivoGravar({ id: idArq, faes_id: f.id, blob: r.blob, hash: hashArquivo, tipo: 'assinatura' });
   if (f.assinaturas[papel]) await db.arquivoApagar(f.assinaturas[papel].arquivo_id);
-  const base = {
+  f.assinaturas[papel] = {
     nome: r.nome, assinado_em: new Date().toISOString(), latitude: loc ? String(loc.latitude) : '', longitude: loc ? String(loc.longitude) : '',
-    dispositivo: app.descricaoAparelho(), arquivo_id: idArq, hash_arquivo: hashArquivo
+    dispositivo: app.descricaoAparelho(), arquivo_id: idArq, hash_arquivo: hashArquivo, hash_conteudo: ''
   };
   // hash do conteúdo NO MOMENTO da assinatura (a regra do papel define o que entra)
-  f.assinaturas[papel] = { ...base, hash_conteudo: '' };
   f.assinaturas[papel].hash_conteudo = await hashDoPapel(montarConteudo(f), papel);
   await salvar(f);
   app.avisar('Assinatura registrada.');
 }
 
 async function finalizar(app, f, apoio) {
-  const pend = [];
-  for (let e = 1; e <= 8; e++) problemasDaEtapa(f, e).forEach(p => pend.push(`Etapa ${e}: ${p}`));
-  const sit = await situacaoAssinaturas(f);
-  if (sit.avaliador !== 'ok') pend.push('Etapa 4: assinatura do avaliador' + (sit.avaliador === 'refazer' ? ' (assinar de novo)' : ''));
-  if (sit.controlador !== 'ok') pend.push('Etapa 8: assinatura do controlador' + (sit.controlador === 'refazer' ? ' (assinar de novo)' : ''));
+  const pend = problemasExecucao(f);
+  if (await situacaoControlador(f) !== 'ok') pend.push('assinatura do controlador');
   if (pend.length) { alert('Ainda falta:\n\n• ' + pend.join('\n• ')); return; }
 
   const r = await pedirAssinatura({
@@ -578,40 +584,44 @@ async function finalizar(app, f, apoio) {
     assinatura_cliente: { nome: ac.nome, assinado_em: ac.assinado_em, latitude: ac.latitude, longitude: ac.longitude, dispositivo: ac.dispositivo, hash_arquivo: ac.hash_arquivo }
   }, `FAES nº ${f.numero_formatado}`);
   for (const x of f.fotos) await app.enfileirar('faes.enviar_arquivo', { faes_id: f.id, tipo: 'foto', ref: x.id }, `Foto da FAES nº ${f.numero_formatado}`, x.arquivo_id);
-  if (conteudo.mapeamento_arquivo) await app.enfileirar('faes.enviar_arquivo', { faes_id: f.id, tipo: 'mapeamento', ref: f.mapeamento.id }, `Mapeamento da FAES nº ${f.numero_formatado}`, f.mapeamento.id);
-  for (const p of ['avaliador', 'controlador', 'cliente']) {
+  if (conteudo.mapeamento_arquivo && conteudo.mapeamento_arquivo.origem === 'local') {
+    await app.enfileirar('faes.enviar_arquivo', { faes_id: f.id, tipo: 'mapeamento', ref: f.mapeamento.id }, `Croqui da FAES nº ${f.numero_formatado}`, f.mapeamento.id);
+  }
+  for (const p of ['controlador', 'cliente']) {
     await app.enfileirar('faes.enviar_arquivo', { faes_id: f.id, tipo: 'assinatura', ref: p }, `Assinatura (${p}) da FAES nº ${f.numero_formatado}`, f.assinaturas[p].arquivo_id);
   }
-  app.avisar(`FAES nº ${f.numero_formatado} assinada e travada.`);
+  await app.registrarSaidaAutomatica(f.os_id, loc);
+  app.avisar(`FAES nº ${f.numero_formatado} gerada e travada. Saída registrada.`);
   await telaFaes(app, f.id);
   app.sincronizar();
 }
 
 // ---------------------------------------------------------------------------
-// Revisão (leitura) — mesma ordem do modelo oficial
+// FAES completa (leitura) — mesma ordem do modelo oficial. Serve para as versões 1 e 2.
 
-async function htmlRevisao(f, apoio, { rascunho }) {
-  const c = rascunho ? montarConteudo(f) : f.conteudo_final;
+async function htmlRevisao(c, apoio) {
   const linha = (r, v) => `<div class="rev-linha"><span>${esc(r)}</span><strong>${esc(v || '—')}</strong></div>`;
   const texto = (r, v) => `<div class="rev-texto"><span>${esc(r)}</span><p>${esc(v || '—')}</p></div>`;
   const ramo = c.cliente.ramo_atividade === 'outro' ? 'Outro: ' + c.cliente.ramo_atividade_outro : RAMOS[c.cliente.ramo_atividade];
   const rt = apoio.rt;
+  const m2 = v => v ? fmtNum(v) + ' m²' : '';
   return `
     <div class="revisao">
-      <p class="rev-titulo">FICHA DE AVALIAÇÃO PARA EXECUÇÃO DO SERVIÇO — FAES nº ${esc(c.numero_formatado)}</p>
-      ${rascunho ? '<p class="aviso-laranja">Mostre esta tela ao cliente para leitura antes da assinatura.</p>' : ''}
+      <p class="rev-titulo">FICHA DE AVALIAÇÃO PARA EXECUÇÃO DO SERVIÇO — FAES${c.numero_formatado ? ' nº ' + esc(c.numero_formatado) : ' (número sai na assinatura)'}</p>
       <h3>1. Dados do cliente</h3>
       ${linha('Cliente', c.cliente.nome)}${linha('Ramo de atividade', ramo)}${linha('Endereço', c.cliente.endereco)}
-      ${linha('Município', c.cliente.municipio)}${linha('Telefone', c.cliente.telefone)}
+      ${linha('Município', c.cliente.municipio)}${linha('Telefone de contato', c.cliente.telefone)}
       <h3>2. Tipo de avaliação</h3>
       ${linha('Tipo', TIPOS[c.tipo_avaliacao])}${linha('Data da avaliação', fmtData(c.data_avaliacao))}
       <h3>3. Caracterização do local</h3>
-      ${texto('Área interna', c.area_interna_descricao)}${linha('Área interna (m²)', c.area_interna_m2)}
-      ${texto('Área externa', c.area_externa_descricao)}${linha('Área externa (m²)', c.area_externa_m2)}
+      ${texto('Área interna', c.area_interna_descricao)}${linha('Área interna', m2(c.area_interna_m2))}
+      ${texto('Área externa', c.area_externa_descricao)}${linha('Área externa', m2(c.area_externa_m2))}
       ${texto('Áreas vicinais e entorno', c.areas_vicinais)}
-      <h3>4. Vetores e pragas encontrados</h3>
+      <h3>4. Vetores e pragas</h3>
       ${linha('Pragas', c.pragas.join(', '))}${c.pragas_outros ? linha('Outros artrópodes', c.pragas_outros) : ''}${c.outras_especies ? linha('Outras espécies', c.outras_especies) : ''}
-      ${linha('Responsável pela avaliação', c.avaliador.nome + (c.avaliador.funcao ? ' — ' + c.avaliador.funcao : ''))}
+      ${c.pragas_alteradas_no_local === 'sim' ? '<p class="suave">Pragas corrigidas pelo técnico no local.</p>' : ''}
+      ${linha('Responsável pela avaliação prévia', c.avaliador.nome + (c.avaliador.funcao ? ' — Função: ' + c.avaliador.funcao : ''))}
+      ${c.versao === '2' ? '<p class="suave">Assinatura cadastrada no escritório, aplicada automaticamente.</p>' : ''}
       <h3>5. Parecer do Responsável Técnico</h3>
       ${texto('Parecer', c.parecer.texto)}
       ${apoio.textos && apoio.textos.observacao_fixa ? `<p class="suave"><em>${esc(apoio.textos.observacao_fixa)}</em></p>` : ''}
@@ -619,11 +629,16 @@ async function htmlRevisao(f, apoio, { rascunho }) {
       ${linha('Aprovação do RT', c.parecer.alterado === 'nao' ? 'modelo aprovado' : 'aguardando aprovação no escritório')}
       <h3>6. Execução do serviço — produtos</h3>
       ${c.produtos.length ? c.produtos.map((p, i) => `<div class="rev-produto"><strong>${i + 1}. ${esc(p.produto_nome)}</strong>
-        <span>${esc([p.ingrediente_ativo, p.grupo_quimico].filter(Boolean).join(' · '))}</span>
-        <span>Praga alvo: ${esc(p.praga_alvo || '—')} · Prazo: ${esc(p.prazo_assistencia_dias || '—')} dias · Concentração: ${esc(p.concentracao_uso || '—')}</span>
-        ${p.observacoes_diluicao ? `<span>Diluição: ${esc(p.observacoes_diluicao)}</span>` : ''}
-        <span class="qtd">Quantidade: ${esc(p.quantidade)} ${esc(p.unidade_medida)}</span></div>`).join('') : '<p>Nenhum produto aplicado.</p>'}
-      ${linha('Mapeamento de iscas', c.mapeamento_iscas === 'sim' ? 'Sim (foto anexada)' : 'Não')}
+        <span>${esc([p.ingrediente_ativo, p.grupo_quimico].filter(Boolean).join(' · ') || 'Ingrediente ativo / grupo químico: —')}</span>
+        <span>Praga alvo: ${esc(p.praga_alvo || '—')} · Prazo de assistência: ${esc(p.prazo_assistencia_dias || '—')} dias</span>
+        <span>Concentração de uso: <b>${esc(p.concentracao_uso || '—')}</b></span>
+        <span>Observações (diluição): ${esc(p.observacoes_diluicao || '—')}</span>
+        <span class="qtd">Quantidade utilizada: ${esc(fmtNum(p.quantidade))} ${esc(p.unidade_medida)}</span></div>`).join('') : '<p>Nenhum produto aplicado.</p>'}
+      ${linha('Mapeamento de iscas', c.mapeamento_iscas === 'sim' ? (c.mapeamento_arquivo && c.mapeamento_arquivo.origem === 'cadastro' ? 'Sim (croqui do cadastro)' : 'Sim (croqui anexado)') : 'Não')}
+      <h3>7. Comprovante de execução</h3>
+      ${linha('Data de execução', fmtData(c.data_execucao))}${linha('Controlador de pragas', c.controlador.nome)}
+      ${c.cliente_nome_legivel ? linha('Cliente (nome legível)', c.cliente_nome_legivel) : ''}
+      ${c.observacao_tecnico ? `<h3>Observações do técnico</h3>${texto('Observação', c.observacao_tecnico)}` : ''}
       ${linha('Fotos anexadas', String(c.fotos.length))}
     </div>`;
 }
@@ -631,7 +646,10 @@ async function htmlRevisao(f, apoio, { rascunho }) {
 async function telaFaesTravada(app, f, apoio) {
   const pendentes = app.estado.fila.filter(i => (i.dados && (i.dados.faes_id === f.id || (i.dados.conteudo && i.dados.conteudo.id === f.id))));
   const comErro = pendentes.filter(i => i.situacao === 'erro');
-  const assin = ['avaliador', 'controlador', 'cliente'].map(p => f.assinaturas[p]).filter(Boolean);
+  const c = f.conteudo_final;
+  const nomes = { avaliador: 'Avaliador', controlador: 'Controlador', cliente: 'Cliente' };
+  const assin = Object.entries(nomes).filter(([p]) => f.assinaturas[p]).map(([p, t]) => [t, f.assinaturas[p]]);
+  if (c.versao === '2') assin.unshift(['Avaliação prévia', { nome: c.avaliador.nome + ' (assinatura cadastrada)', assinado_em: '' }]);
   app.$app.innerHTML = `
     <header class="topo">
       <button class="voltar" id="btn-voltar" type="button">‹ OS</button>
@@ -642,14 +660,10 @@ async function telaFaesTravada(app, f, apoio) {
       <span class="suave">${comErro.length ? 'Envio com problema: ' + esc(comErro[0].erro) + ' — avise o escritório.'
         : (pendentes.length ? `${pendentes.length} item(ns) pendente(s) de envio (FAES, fotos e assinaturas).` : 'Enviada ao escritório ✓')}</span></div>
     </div>
-    <section class="bloco">${await htmlRevisao(f, apoio, { rascunho: false })}
-      <h3>7. Comprovante de execução</h3>
-      <div class="rev-linha"><span>Data de execução</span><strong>${esc(fmtData(f.conteudo_final.data_execucao))}</strong></div>
-      <div class="rev-linha"><span>Controlador de pragas</span><strong>${esc(f.conteudo_final.controlador.nome)}</strong></div>
-      <div class="rev-linha"><span>Cliente (nome legível)</span><strong>${esc(f.conteudo_final.cliente_nome_legivel)}</strong></div>
+    <section class="bloco">${await htmlRevisao(c, apoio)}
       <h3>Registro de assinaturas eletrônicas</h3>
-      ${assin.map((a, i) => `<div class="rev-linha"><span>${['Avaliador', 'Controlador', 'Cliente'][i]}</span>
-        <strong>${esc(a.nome)} — ${esc(fmtDataHora(a.assinado_em))}${a.latitude ? ' — local registrado' : ''}</strong></div>`).join('')}
+      ${assin.map(([t, a]) => `<div class="rev-linha"><span>${t}</span>
+        <strong>${esc(a.nome)}${a.assinado_em ? ' — ' + esc(fmtDataHora(a.assinado_em)) : ''}${a.latitude ? ' — local registrado' : ''}</strong></div>`).join('')}
       <p class="hash">Código de integridade (SHA-256): ${esc(f.hash_final)}</p>
       <p class="suave">O PDF para o cliente chega na próxima etapa do sistema (Prompt 4).</p>
     </section>`;

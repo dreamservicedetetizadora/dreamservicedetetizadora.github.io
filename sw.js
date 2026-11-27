@@ -1,6 +1,6 @@
 // Service worker: guarda o aplicativo no celular para abrir sem internet.
 // Ao publicar uma versão nova, mude VERSAO (o script de publicação faz isso sozinho).
-const VERSAO = '0.3.0-039e08ae';
+const VERSAO = '0.4.0-1a56a5ec';
 const CACHE = 'dream-tecnico-' + VERSAO;
 const ARQUIVOS = [
   './',
@@ -14,6 +14,9 @@ const ARQUIVOS = [
   'js/faes.js',
   'js/hash.js',
   'js/midia.js',
+  'js/calculo.js',
+  'painel.html',
+  'js/painel.js',
   'icones/icone-192.png',
   'icones/icone-512.png',
   'icones/icone-maskable-512.png',
@@ -45,6 +48,8 @@ self.addEventListener('fetch', ev => {
   if (url.origin !== self.location.origin) return; // API do Google e Maps: sempre direto pela internet
 
   if (req.mode === 'navigate') {
+    // painel.html é do escritório (precisa de internet); o resto abre o aplicativo do técnico
+    if (url.pathname.endsWith('/painel.html')) { ev.respondWith(fetch(req).catch(() => caches.match('painel.html'))); return; }
     ev.respondWith(caches.match('index.html').then(r => r || fetch(req)));
     return;
   }

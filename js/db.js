@@ -51,6 +51,7 @@ export const faesListar = () => operacao('faes', 'readonly', s => s.getAll());
 export const arquivoObter = id => operacao('arquivos', 'readonly', s => s.get(id));
 export const arquivoGravar = a => operacao('arquivos', 'readwrite', s => s.put(a));
 export const arquivoApagar = id => operacao('arquivos', 'readwrite', s => s.delete(id));
+export const faesApagar = id => operacao('faes', 'readwrite', s => s.delete(id));
 
 /** Pede ao navegador para não apagar os dados do aplicativo quando faltar espaço. */
 export async function pedirArmazenamentoPersistente() {

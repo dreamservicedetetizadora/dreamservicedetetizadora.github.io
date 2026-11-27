@@ -1,0 +1,607 @@
+// Painel do escritório (Prompt 3b) — precisa de internet.
+// - Agenda: OS lançadas, com aviso do que falta para o técnico gerar a FAES.
+// - Lançar / editar OS: tudo o que se sabe antes do serviço vai junto (dados da FAES).
+//   "Copiar da última OS deste endereço" deixa os campos copiados em destaque até serem conferidos.
+// - Configurações (admin): responsável pela avaliação prévia — nome, função e assinatura (uma vez só).
+import { chamarApi, ErroRede } from './api.js';
+import { pedirAssinatura } from './midia.js';
+import { sha256Bytes } from './hash.js';
+import { recalcular, UNIDADES_DOSE, UNIDADES_CALDA } from './calculo.js';
+
+const FUSO = 'America/Sao_Paulo';
+const $app = document.getElementById('app');
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const hoje = (dias = 0) => new Intl.DateTimeFormat('en-CA', { timeZone: FUSO }).format(new Date(Date.now() + dias * 86400000));
+const fmtData = s => (s && /^\d{4}-\d{2}-\d{2}/.test(s)) ? s.slice(0, 10).split('-').reverse().join('/') : (s || '');
+const fmtNum = v => String(v ?? '').replace('.', ',');
+const RAMOS = { condominio: 'Condomínio', residencia: 'Residência', industria: 'Indústria', hospital: 'Hospital', escola: 'Escola', orgao_publico: 'Órgão público', comercio: 'Comércio', outro: 'Outro' };
+const TIPOS = { proposta_tecnica: 'Proposta técnica', monitoramento: 'Monitoramento' };
+const STATUS = { agendada: 'Agendada', em_andamento: 'Em andamento', visita_concluida: 'Visita concluída', cancelada: 'Cancelada' };
+const lerLocal = k => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; } };
+const gravarLocal = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch { /* sem armazenamento */ } };
+
+const estado = { sessao: lerLocal('painel_sessao'), apoio: null, clientes: [], locais: {}, ordens: [] };
+
+let timerToast;
+function avisar(msg, ms = 4000) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(timerToast); timerToast = setTimeout(() => { t.hidden = true; }, ms);
+}
+
+async function api(acao, dados = {}) {
+  let r;
+  try { r = await chamarApi(acao, dados, estado.sessao && estado.sessao.token, 90000); }
+  catch (e) { throw new Error(e instanceof ErroRede ? 'Sem internet ou servidor fora do ar. Tente de novo.' : e.message); }
+  if (!r.ok) {
+    if (r.erro.codigo === 'NAO_AUTENTICADO') { gravarLocal('painel_sessao', null); estado.sessao = null; telaLogin('Sessão expirada. Entre de novo.'); }
+    throw new Error(r.erro.mensagem);
+  }
+  return r.dados;
+}
+
+function blobParaBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const l = new FileReader();
+    l.onload = () => resolve(String(l.result).split(',')[1] || '');
+    l.onerror = () => reject(l.error);
+    l.readAsDataURL(blob);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Login e moldura
+
+function telaLogin(msg = '') {
+  $app.innerHTML = `<section class="login">
+    <div class="marca"><img src="icones/icone-192.png" alt=""><h1>Painel do escritório</h1><p>Dream Service</p></div>
+    ${msg ? `<div class="erro">${esc(msg)}</div>` : ''}
+    <form id="f-login">
+      <label class="campo"><span>Usuário</span><input name="usuario" autocomplete="username" autocapitalize="none" required></label>
+      <label class="campo"><span>PIN (6 números)</span><input name="pin" class="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password" required></label>
+      <button class="btn" type="submit">Entrar</button>
+    </form></section>`;
+  document.getElementById('f-login').onsubmit = async ev => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    const b = ev.target.querySelector('button'); b.disabled = true; b.textContent = 'Entrando…';
+    try {
+      const r = await chamarApi('login', { usuario: fd.get('usuario'), pin: fd.get('pin'), dispositivo: 'painel do escritório' });
+      if (!r.ok) throw new Error(r.erro.mensagem);
+      if (!['admin', 'escritorio', 'rt'].includes(r.dados.usuario.perfil)) throw new Error('Este usuário é de técnico: use o aplicativo do técnico.');
+      estado.sessao = r.dados; gravarLocal('painel_sessao', r.dados);
+      await iniciarPainel();
+    } catch (e) { telaLogin(e instanceof ErroRede ? 'Sem internet.' : e.message); }
+  };
+}
+
+function moldura(aba, corpo) {
+  const admin = estado.sessao.usuario.perfil === 'admin';
+  $app.innerHTML = `
+    <header class="topo topo-painel">
+      <h1>Painel · ${esc(estado.sessao.usuario.nome.split(' ')[0])}</h1>
+      <nav class="abas">
+        <button type="button" data-aba="agenda" class="${aba === 'agenda' ? 'atual' : ''}">Agenda</button>
+        ${estado.sessao.usuario.perfil !== 'rt' ? `<button type="button" data-aba="nova" class="${aba === 'os' ? 'atual' : ''}">Lançar OS</button>` : ''}
+        ${admin ? `<button type="button" data-aba="config" class="${aba === 'config' ? 'atual' : ''}">Configurações</button>` : ''}
+        <button type="button" data-aba="sair">Sair</button>
+      </nav>
+    </header>
+    <div class="painel-corpo">${corpo}</div>`;
+  $app.querySelectorAll('[data-aba]').forEach(b => b.onclick = () => {
+    const a = b.dataset.aba;
+    if (a === 'agenda') telaAgenda();
+    if (a === 'nova') telaOs(null);
+    if (a === 'config') telaConfig();
+    if (a === 'sair') { api('logout').catch(() => {}); gravarLocal('painel_sessao', null); estado.sessao = null; telaLogin(); }
+  });
+}
+
+async function carregarBase() {
+  const [apoio, clientes] = await Promise.all([api('painel.apoio'), api('clientes.listar')]);
+  estado.apoio = apoio;
+  estado.clientes = clientes.sort((a, b) => a.nome.localeCompare(b.nome));
+}
+
+async function locaisDe(clienteId) {
+  if (!clienteId) return [];
+  if (!estado.locais[clienteId]) estado.locais[clienteId] = await api('locais_cliente.listar', { cliente_id: clienteId });
+  return estado.locais[clienteId];
+}
+
+// ---------------------------------------------------------------------------
+// O que falta para a FAES (mesma regra do servidor: Painel.js pendenciasFaesDaOs_)
+
+function pendencias(f, cliente = {}, local = {}) {
+  const p = [];
+  const ramo = cliente.ramo_atividade || f.ramo_atividade;
+  if (!RAMOS[ramo]) p.push('ramo de atividade do cliente');
+  else if (ramo === 'outro' && !(cliente.ramo_atividade_outro || f.ramo_atividade_outro)) p.push('qual é o ramo "outro"');
+  if (!local.endereco || !local.municipio) p.push('endereço e município');
+  if (!(f.contato_telefone || local.telefone_local || cliente.telefone)) p.push('telefone de contato');
+  if (!TIPOS[f.tipo_avaliacao]) p.push('tipo de avaliação');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(f.data_avaliacao || '')) p.push('data da avaliação');
+  if (!(f.pragas || []).length && !f.pragas_outros && !f.outras_especies) p.push('pragas-alvo');
+  if (!String(f.parecer_texto || '').trim()) p.push('parecer');
+  if (!['sim', 'nao'].includes(f.mapeamento_iscas)) p.push('mapeamento de iscas (sim ou não)');
+  return p;
+}
+
+const lerJson = (t, padrao) => { if (Array.isArray(t)) return t; try { return JSON.parse(t || ''); } catch { return padrao; } };
+
+// ---------------------------------------------------------------------------
+// Agenda
+
+async function telaAgenda() {
+  moldura('agenda', '<p class="carregando">Carregando a agenda…</p>');
+  try {
+    if (!estado.apoio) await carregarBase();
+    estado.ordens = await api('ordens_servico.listar');
+  } catch (e) { moldura('agenda', `<div class="erro">${esc(e.message)}</div>`); return; }
+  const desde = hoje(-7);
+  const lista = estado.ordens.filter(o => o.data_agendada >= desde && o.status !== 'cancelada')
+    .sort((a, b) => (a.data_agendada + (a.hora_agendada || '')).localeCompare(b.data_agendada + (b.hora_agendada || '')));
+  const cli = Object.fromEntries(estado.clientes.map(c => [c.id, c]));
+  const tec = Object.fromEntries(estado.apoio.tecnicos.map(t => [t.id, t]));
+  for (const o of lista) await locaisDe(o.cliente_id);
+  const local = o => (estado.locais[o.cliente_id] || []).find(l => l.id === o.local_id) || {};
+  moldura('agenda', `
+    <h2 class="secao">Agenda (de ${fmtData(desde)} em diante)</h2>
+    ${lista.length ? `<div class="tabela-os">${lista.map(o => {
+      const f = { ...o, pragas: lerJson(o.pragas, []) };
+      const p = o.status === 'visita_concluida' ? [] : pendencias(f, cli[o.cliente_id], local(o));
+      return `<button type="button" class="linha-os" data-os="${esc(o.id)}">
+        <span class="quando"><b>${fmtData(o.data_agendada)}</b> ${esc(o.hora_agendada || '')}</span>
+        <span class="quem"><b>${esc((cli[o.cliente_id] || {}).nome || '?')}</b><small>${esc(local(o).descricao || '')} · ${esc(o.tipos_servico || '')}</small></span>
+        <span class="tec">${esc((tec[o.tecnico_id] || {}).nome || '—')}</span>
+        <span>${esc(STATUS[o.status] || o.status)}</span>
+        <span class="${p.length ? 'falta' : 'ok-txt'}">${p.length ? 'FAES: falta ' + esc(p.join(', ')) : 'FAES pronta ✓'}</span>
+      </button>`;
+    }).join('')}</div>` : '<div class="vazio">Nenhuma OS lançada.</div>'}`);
+  $app.querySelectorAll('[data-os]').forEach(b => b.onclick = () => telaOs(b.dataset.os));
+}
+
+// ---------------------------------------------------------------------------
+// Lançar / editar OS
+
+const CAMPOS_COPIAVEIS = ['tecnico_id', 'hora_agendada', 'tipos_servico', 'contato_nome', 'contato_telefone', 'tipo_avaliacao', 'data_avaliacao',
+  'area_interna_descricao', 'area_interna_m2', 'area_externa_descricao', 'area_externa_m2', 'areas_vicinais',
+  'pragas', 'pragas_outros', 'outras_especies', 'parecer_modelo_id', 'parecer_texto', 'mapeamento_iscas', 'observacoes'];
+const ROTULOS = {
+  tecnico_id: 'Técnico', hora_agendada: 'Horário', tipos_servico: 'Serviço', contato_nome: 'Contato', contato_telefone: 'Telefone de contato',
+  tipo_avaliacao: 'Tipo de avaliação', data_avaliacao: 'Data da avaliação', area_interna_descricao: 'Área interna', area_interna_m2: 'Área interna (m²)',
+  area_externa_descricao: 'Área externa', area_externa_m2: 'Área externa (m²)', areas_vicinais: 'Entorno', pragas: 'Pragas-alvo',
+  pragas_outros: 'Outros artrópodes', outras_especies: 'Outras espécies', parecer_modelo_id: 'Modelo de parecer', parecer_texto: 'Parecer',
+  mapeamento_iscas: 'Mapeamento de iscas', observacoes: 'Observações para o técnico'
+};
+
+let form = null; // estado da tela de OS
+
+async function telaOs(osId) {
+  moldura('os', '<p class="carregando">Carregando…</p>');
+  try {
+    if (!estado.apoio) await carregarBase();
+    if (osId && !estado.ordens.length) estado.ordens = await api('ordens_servico.listar');
+  } catch (e) { moldura('os', `<div class="erro">${esc(e.message)}</div>`); return; }
+  const o = osId ? estado.ordens.find(x => x.id === osId) : null;
+  form = {
+    id: o ? o.id : '', status: o ? o.status : 'agendada', cliente_id: o ? o.cliente_id : '', local_id: o ? o.local_id : '',
+    tecnico_id: o ? o.tecnico_id : '', data_agendada: o ? o.data_agendada : hoje(), hora_agendada: o ? o.hora_agendada : '',
+    tipos_servico: o ? o.tipos_servico : '', contato_nome: o ? o.contato_nome : '', contato_telefone: o ? o.contato_telefone : '',
+    tipo_avaliacao: o ? o.tipo_avaliacao : '', data_avaliacao: o ? o.data_avaliacao : hoje(),
+    area_interna_descricao: o ? o.area_interna_descricao : '', area_interna_m2: o ? o.area_interna_m2 : '',
+    area_externa_descricao: o ? o.area_externa_descricao : '', area_externa_m2: o ? o.area_externa_m2 : '', areas_vicinais: o ? o.areas_vicinais : '',
+    pragas: o ? lerJson(o.pragas, []) : [], pragas_outros: o ? o.pragas_outros : '', outras_especies: o ? o.outras_especies : '',
+    parecer_modelo_id: o ? o.parecer_modelo_id : '', parecer_texto: o ? o.parecer_texto : '',
+    produtos: o ? lerJson(o.produtos_previstos, []).map(p => recalcular({ ...p })) : [],
+    mapeamento_iscas: o ? o.mapeamento_iscas : '', observacoes: o ? o.observacoes : '', copiada_de_os_id: o ? o.copiada_de_os_id : '',
+    ramo_atividade: '', ramo_atividade_outro: '',
+    copiados: new Set(), copiadoDe: null
+  };
+  await desenharOs();
+}
+
+function marca(chave) {
+  return form.copiados.has(chave) ? 'copiado' : '';
+}
+function botaoConferir(chave) {
+  return form.copiados.has(chave) ? `<button type="button" class="conferir" data-conferir="${esc(chave)}">✓ Conferido</button>` : '';
+}
+function campo(chave, rotulo, { tipo = 'text', modo = '', obrig = false, longo = false, ajuda = '' } = {}) {
+  const v = form[chave] ?? '';
+  return `<label class="campo ${marca(chave)}" data-bloco="${chave}"><span>${esc(rotulo)}${obrig ? ' *' : ''} ${botaoConferir(chave)}</span>
+    ${ajuda ? `<small class="ajuda">${esc(ajuda)}</small>` : ''}
+    ${longo ? `<textarea rows="4" data-f="${chave}">${esc(v)}</textarea>`
+      : `<input type="${tipo}" ${modo ? `inputmode="${modo}"` : ''} data-f="${chave}" value="${esc(tipo === 'text' && modo === 'decimal' ? fmtNum(v) : v)}">`}</label>`;
+}
+function chips(campoFrase, chave) {
+  const frases = (estado.apoio.frases || []).filter(x => x.campo === campoFrase);
+  return frases.length ? `<div class="chips">${frases.map(x => `<button type="button" class="chip" data-chip="${esc(chave)}" data-frase="${esc(x.texto)}">${esc(x.texto)}</button>`).join('')}</div>` : '';
+}
+
+function htmlProdutoPrevisto(it, i) {
+  const ap = estado.apoio;
+  const opt = (lista, v) => lista.map(u => `<option ${v === u ? 'selected' : ''}>${u}</option>`).join('');
+  const chave = 'produto:' + i;
+  return `<div class="item-produto ${marca(chave)}" data-bloco="${chave}">
+    <div class="linha-titulo"><strong>Produto ${i + 1}</strong>${botaoConferir(chave)}
+      <button type="button" class="btn btn-pequeno btn-claro" data-remover="${i}">Remover</button></div>
+    <label class="campo"><span>Produto *</span><select data-p="${i}" data-k="produto_id"><option value="">Escolha…</option>
+      ${ap.produtos.map(p => `<option value="${esc(p.id)}" ${it.produto_id === p.id ? 'selected' : ''}>${esc(p.nome)}</option>`).join('')}</select></label>
+    ${it.produto_id ? `<p class="suave">Concentração do produto no cadastro: <b>${esc(it.concentracao_produto || 'não informada')}</b>
+      ${it.concentracao_produto ? '' : ' — complete no cadastro de produtos para o sistema calcular sozinho.'}</p>` : ''}
+    <div class="grade-3">
+      <label class="campo"><span>Praga alvo</span><input data-p="${i}" data-k="praga_alvo" value="${esc(it.praga_alvo)}"></label>
+      <label class="campo"><span>Prazo de assistência (dias)</span><input inputmode="numeric" data-p="${i}" data-k="prazo_assistencia_dias" value="${esc(it.prazo_assistencia_dias)}"></label>
+      <div class="campo"><span>Forma de uso</span><div class="opcoes duas">
+        <label class="opcao"><input type="radio" name="modo${i}" data-p="${i}" data-k="modo" value="diluido" ${it.modo !== 'pronto_uso' ? 'checked' : ''}> Diluído</label>
+        <label class="opcao"><input type="radio" name="modo${i}" data-p="${i}" data-k="modo" value="pronto_uso" ${it.modo === 'pronto_uso' ? 'checked' : ''}> Pronto uso</label></div></div>
+    </div>
+    ${it.modo !== 'pronto_uso' ? `<div class="grade-diluicao">
+      <label class="campo"><span>Diluição: produto *</span><input inputmode="decimal" data-p="${i}" data-k="dose_produto" value="${esc(fmtNum(it.dose_produto))}"></label>
+      <label class="campo"><span>Unid.</span><select data-p="${i}" data-k="dose_unidade">${opt(UNIDADES_DOSE, it.dose_unidade)}</select></label>
+      <label class="campo"><span>em calda *</span><input inputmode="decimal" data-p="${i}" data-k="volume_calda" value="${esc(fmtNum(it.volume_calda))}"></label>
+      <label class="campo"><span>Unid.</span><select data-p="${i}" data-k="calda_unidade">${opt(UNIDADES_CALDA, it.calda_unidade)}</select></label>
+      <label class="campo"><span>de</span><input data-p="${i}" data-k="diluente" value="${esc(it.diluente)}"></label>
+    </div>` : ''}
+    <div class="grade-3">
+      <label class="campo"><span>Concentração de uso *</span>
+        ${it.concentracao_calculada === 'sim' ? `<output class="calculado" data-saida="${i}">${esc(it.concentracao_uso)}</output><small class="ajuda">Calculada pelo sistema</small>`
+          : `<input data-p="${i}" data-k="concentracao_uso" value="${esc(it.concentracao_uso)}" placeholder="ex.: 0,0625%"><small class="ajuda">Digite (o cadastro do produto não tem a concentração)</small>`}</label>
+      <label class="campo"><span>Quantidade prevista (estoque) *</span><input inputmode="decimal" data-p="${i}" data-k="quantidade_prevista" value="${esc(fmtNum(it.quantidade_prevista))}"></label>
+      <label class="campo"><span>Unidade *</span><select data-p="${i}" data-k="unidade_medida"><option value="">—</option>${opt(ap.unidades_medida, it.unidade_medida)}</select></label>
+    </div>
+    <label class="campo"><span>Observações</span><textarea rows="2" data-p="${i}" data-k="observacoes" placeholder="Ex.: aplicar em rodapés e frestas; manter área fechada por 2 horas">${esc(it.observacoes)}</textarea></label>
+    <p class="previa-diluicao" data-previa="${i}">Na FAES: <b>${esc(it.observacoes_diluicao || '—')}</b></p>
+  </div>`;
+}
+
+async function desenharOs() {
+  const ap = estado.apoio;
+  const cliente = estado.clientes.find(c => c.id === form.cliente_id) || null;
+  const locais = await locaisDe(form.cliente_id);
+  const local = locais.find(l => l.id === form.local_id) || null;
+  const pragasFaes = ap.pragas.filter(p => p.mostrar_na_faes === 'sim');
+  const grupos = { artropode: 'Artrópodes', roedor: 'Roedores', outras: 'Outras espécies' };
+  const modelo = ap.modelos_parecer.find(m => m.id === form.parecer_modelo_id);
+  const parecerAprovado = modelo && modelo.aprovado && String(modelo.texto).trim() === String(form.parecer_texto || '').trim();
+  const tipos = String(form.tipos_servico || '').split(';').map(x => x.trim()).filter(Boolean);
+  const pend = pendencias(form, cliente || {}, local || {});
+  const n = form.copiados.size;
+
+  moldura('os', `
+    <h2 class="secao">${form.id ? 'Editar OS' : 'Lançar OS'}</h2>
+    ${n ? `<div class="aviso-copiado" role="status"><b>${n} campo(s) copiado(s) da OS de ${fmtData(form.copiadoDe)}</b> estão destacados em amarelo.
+      Revise cada um: corrija o que mudou ou toque em “✓ Conferido”. Só dá para salvar depois de revisar todos.</div>` : ''}
+    <section class="bloco">
+      <h3>Cliente e endereço</h3>
+      <div class="grade-2">
+        <label class="campo"><span>Cliente *</span><select id="sel-cliente"><option value="">Escolha…</option>
+          ${estado.clientes.map(c => `<option value="${esc(c.id)}" ${c.id === form.cliente_id ? 'selected' : ''}>${esc(c.nome)}</option>`).join('')}</select></label>
+        <label class="campo"><span>Endereço *</span><select id="sel-local" ${cliente ? '' : 'disabled'}><option value="">Escolha…</option>
+          ${locais.map(l => `<option value="${esc(l.id)}" ${l.id === form.local_id ? 'selected' : ''}>${esc(l.descricao || l.endereco)}</option>`).join('')}</select></label>
+      </div>
+      ${local ? `<p class="suave">${esc([[local.endereco, local.numero].filter(Boolean).join(', '), local.bairro, [local.municipio, local.uf].filter(Boolean).join('/')].filter(Boolean).join(' — '))}</p>` : ''}
+      ${cliente && !RAMOS[cliente.ramo_atividade] ? `<label class="campo"><span>Ramo de atividade do cliente * <small>(fica gravado no cadastro do cliente)</small></span>
+        <select data-f="ramo_atividade"><option value="">Escolha…</option>${Object.entries(RAMOS).map(([k, v]) => `<option value="${k}" ${form.ramo_atividade === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+        ${form.ramo_atividade === 'outro' ? campo('ramo_atividade_outro', 'Qual?', { obrig: true }) : ''}` : (cliente ? `<p class="suave">Ramo de atividade: ${esc(RAMOS[cliente.ramo_atividade])}</p>` : '')}
+      ${local && !form.id ? `<button type="button" class="btn btn-claro" id="btn-copiar">Copiar da última OS deste endereço</button>` : ''}
+      <div class="grade-2">${campo('contato_nome', 'Contato no local')}${campo('contato_telefone', 'Telefone de contato', { tipo: 'tel', ajuda: local || cliente ? 'Vazio = ' + ((local && local.telefone_local) || (cliente && cliente.telefone) || 'nenhum telefone no cadastro') : '' })}</div>
+    </section>
+    <section class="bloco">
+      <h3>Agenda</h3>
+      <div class="grade-3">
+        <label class="campo ${marca('tecnico_id')}" data-bloco="tecnico_id"><span>Técnico * ${botaoConferir('tecnico_id')}</span><select data-f="tecnico_id"><option value="">Escolha…</option>
+          ${ap.tecnicos.map(t => `<option value="${esc(t.id)}" ${t.id === form.tecnico_id ? 'selected' : ''}>${esc(t.nome)}</option>`).join('')}</select></label>
+        ${campo('data_agendada', 'Data *', { tipo: 'date' })}
+        ${campo('hora_agendada', 'Horário', { tipo: 'time' })}
+      </div>
+      <div class="campo ${marca('tipos_servico')}" data-bloco="tipos_servico"><span>Serviço * ${botaoConferir('tipos_servico')}</span><div class="opcoes grade-opcoes">
+        ${ap.tipos_servico.map(t => `<label class="opcao"><input type="checkbox" data-tipo="${esc(t.nome)}" ${tipos.includes(t.nome) ? 'checked' : ''}> ${esc(t.nome)}</label>`).join('')}</div></div>
+    </section>
+    <section class="bloco">
+      <h3>FAES — 2. Tipo de avaliação</h3>
+      <div class="grade-2">
+        <div class="campo ${marca('tipo_avaliacao')}" data-bloco="tipo_avaliacao"><span>Tipo * ${botaoConferir('tipo_avaliacao')}</span><div class="opcoes duas">
+          ${Object.entries(TIPOS).map(([k, v]) => `<label class="opcao"><input type="radio" name="tipo" data-f="tipo_avaliacao" value="${k}" ${form.tipo_avaliacao === k ? 'checked' : ''}> ${v}</label>`).join('')}</div></div>
+        ${campo('data_avaliacao', 'Data da avaliação *', { tipo: 'date' })}
+      </div>
+      <p class="suave">Responsável pela avaliação prévia: <b>${esc(ap.avaliador.nome)}</b> — Função: <b>${esc(ap.avaliador.funcao)}</b>
+        ${ap.avaliador.assinatura_hash ? '(assinatura cadastrada ✓)' : '<span class="falta">(assinatura ainda não cadastrada: Configurações)</span>'}</p>
+    </section>
+    <section class="bloco">
+      <h3>FAES — 3. Caracterização do local (locais a tratar)</h3>
+      ${campo('area_interna_descricao', 'Descrição da área interna', { longo: true })}${chips('area_interna_descricao', 'area_interna_descricao')}
+      ${campo('area_interna_m2', 'Área interna (m²)', { modo: 'decimal' })}
+      ${campo('area_externa_descricao', 'Descrição da área externa', { longo: true })}${chips('area_externa_descricao', 'area_externa_descricao')}
+      ${campo('area_externa_m2', 'Área externa (m²)', { modo: 'decimal' })}
+      ${campo('areas_vicinais', 'Áreas vicinais e entorno', { longo: true })}${chips('areas_vicinais', 'areas_vicinais')}
+    </section>
+    <section class="bloco">
+      <h3>FAES — 4. Pragas-alvo</h3>
+      <div class="${marca('pragas')}" data-bloco="pragas">${botaoConferir('pragas')}
+        ${Object.entries(grupos).map(([g, t]) => `<p class="suave"><b>${t}</b></p><div class="opcoes grade-opcoes">${pragasFaes.filter(p => p.grupo === g).map(p =>
+          `<label class="opcao"><input type="checkbox" data-praga="${esc(p.nome)}" ${form.pragas.includes(p.nome) ? 'checked' : ''}> ${esc(p.nome)}</label>`).join('')}</div>`).join('')}</div>
+      <div class="grade-2">${campo('pragas_outros', 'Outros artrópodes')}${campo('outras_especies', 'Outras espécies de interesse à saúde')}</div>
+    </section>
+    <section class="bloco">
+      <h3>FAES — 5. Parecer do Responsável Técnico</h3>
+      <label class="campo ${marca('parecer_modelo_id')}" data-bloco="parecer_modelo_id"><span>Modelo de parecer ${botaoConferir('parecer_modelo_id')}</span><select data-f="parecer_modelo_id"><option value="">Sem modelo (escrever)</option>
+        ${ap.modelos_parecer.map(m => `<option value="${esc(m.id)}" ${m.id === form.parecer_modelo_id ? 'selected' : ''}>${esc(m.titulo)}${m.aprovado ? ' ✓ aprovado pelo RT' : ''}</option>`).join('')}</select></label>
+      ${campo('parecer_texto', 'Parecer *', { longo: true })}${chips('parecer_rt', 'parecer_texto')}
+      <p class="${parecerAprovado ? 'assinado ok' : 'aviso-laranja'}">${parecerAprovado ? '✓ Modelo aprovado pelo RT, sem alteração: a FAES sai aprovada.'
+        : 'Parecer sem modelo aprovado (ou alterado): a FAES ficará aguardando a aprovação do RT.'}</p>
+    </section>
+    <section class="bloco">
+      <h3>FAES — 6. Produtos previstos (quantidade, diluição, concentração e observações)</h3>
+      <p class="suave">O técnico confirma ou corrige a quantidade utilizada no local. A quantidade confirmada vai para a FAES e para o estoque.</p>
+      ${form.produtos.map(htmlProdutoPrevisto).join('')}
+      <button type="button" class="btn btn-claro" id="btn-add-prod">+ Adicionar produto</button>
+      <div class="campo ${marca('mapeamento_iscas')}" data-bloco="mapeamento_iscas" style="margin-top:16px"><span>Mapeamento de iscas * ${botaoConferir('mapeamento_iscas')}</span><div class="opcoes duas">
+        <label class="opcao"><input type="radio" name="mapa" data-f="mapeamento_iscas" value="sim" ${form.mapeamento_iscas === 'sim' ? 'checked' : ''}> Sim</label>
+        <label class="opcao"><input type="radio" name="mapa" data-f="mapeamento_iscas" value="nao" ${form.mapeamento_iscas === 'nao' ? 'checked' : ''}> Não</label></div></div>
+      ${form.mapeamento_iscas === 'sim' ? (local ? `<div class="bloco-mapa">
+        ${local.croqui_hash ? `<p class="assinado ok">✓ Croqui cadastrado neste endereço em ${fmtData(local.croqui_atualizado_em)}. Vale para todas as visitas.</p>
+          <button type="button" class="btn btn-pequeno btn-claro" id="btn-ver-croqui">Ver croqui</button><img id="img-croqui" class="miniatura" alt="Croqui" hidden>`
+          : '<p class="aviso-laranja">Este endereço ainda não tem croqui. Envie a imagem (foto ou desenho escaneado).</p>'}
+        <label class="btn btn-claro arquivo">${local.croqui_hash ? 'Trocar croqui' : 'Enviar croqui'}<input type="file" accept="image/jpeg,image/png" id="arq-croqui" hidden></label>
+      </div>` : '<p class="suave">Escolha o endereço para enviar o croqui.</p>') : ''}
+    </section>
+    <section class="bloco">
+      ${campo('observacoes', 'Observações para o técnico', { longo: true })}
+    </section>
+    ${pend.length ? `<p class="aviso-laranja">Para o técnico gerar a FAES ainda falta: ${esc(pend.join(', '))}.</p>` : '<p class="assinado ok">✓ Tudo pronto para o técnico gerar a FAES.</p>'}
+    <div class="navegacao">
+      <button type="button" class="btn btn-claro" id="btn-cancelar">Cancelar</button>
+      <button type="button" class="btn btn-verde" id="btn-salvar">${form.id ? 'Salvar alterações' : 'Salvar OS'}</button>
+    </div>`);
+
+  ligarEventosOs(cliente, local);
+}
+
+function tirarDestaque(chave) {
+  if (!form.copiados.delete(chave)) return false;
+  const el = $app.querySelector(`[data-bloco="${CSS.escape(chave)}"]`) || $app.querySelector(`[data-f="${CSS.escape(chave)}"]`)?.closest('.campo');
+  if (el) { el.classList.remove('copiado'); el.querySelector('.conferir')?.remove(); }
+  const aviso = $app.querySelector('.aviso-copiado b');
+  if (aviso) aviso.textContent = `${form.copiados.size} campo(s) copiado(s) da OS de ${fmtData(form.copiadoDe)}`;
+  if (!form.copiados.size) $app.querySelector('.aviso-copiado')?.remove();
+  return true;
+}
+
+function ligarEventosOs(cliente, local) {
+  const ap = estado.apoio;
+  const redesenhar = () => { const y = window.scrollY; desenharOs().then(() => window.scrollTo(0, y)); };
+  $app.querySelector('#sel-cliente').onchange = e => { form.cliente_id = e.target.value; form.local_id = ''; redesenhar(); };
+  $app.querySelector('#sel-local').onchange = e => { form.local_id = e.target.value; redesenhar(); };
+  $app.querySelectorAll('[data-f]').forEach(el => {
+    const estrutural = el.type === 'radio' || el.tagName === 'SELECT';
+    el.addEventListener(estrutural ? 'change' : 'input', () => {
+      const k = el.dataset.f;
+      form[k] = el.inputMode === 'decimal' ? el.value.replace(',', '.') : el.value;
+      tirarDestaque(k);
+      if (k === 'parecer_modelo_id') {
+        const m = ap.modelos_parecer.find(x => x.id === el.value);
+        if (m && (!form.parecer_texto || confirm('Trocar o texto do parecer pelo do modelo?'))) form.parecer_texto = m.texto;
+        tirarDestaque('parecer_texto');
+      }
+      if (estrutural || k === 'parecer_texto') redesenhar();
+    });
+    if (el.dataset.f === 'parecer_texto') el.addEventListener('change', redesenhar);
+  });
+  $app.querySelectorAll('[data-conferir]').forEach(b => b.onclick = e => { e.preventDefault(); tirarDestaque(b.dataset.conferir); });
+  $app.querySelectorAll('[data-tipo]').forEach(el => el.onchange = () => {
+    form.tipos_servico = [...$app.querySelectorAll('[data-tipo]:checked')].map(x => x.dataset.tipo).join('; ');
+    tirarDestaque('tipos_servico');
+  });
+  $app.querySelectorAll('[data-praga]').forEach(el => el.onchange = () => {
+    form.pragas = [...$app.querySelectorAll('[data-praga]:checked')].map(x => x.dataset.praga);
+    tirarDestaque('pragas');
+  });
+  $app.querySelectorAll('[data-chip]').forEach(b => b.onclick = () => {
+    const k = b.dataset.chip, atual = String(form[k] || '').trim();
+    form[k] = (atual ? atual + (k === 'parecer_texto' ? '\n' : ' ') : '') + b.dataset.frase;
+    tirarDestaque(k); redesenhar();
+  });
+
+  // Produtos
+  const garantia = () => {
+    const t = ap.tipos_servico.find(x => String(form.tipos_servico).includes(x.nome) && x.garantia_dias);
+    return t ? t.garantia_dias : '';
+  };
+  $app.querySelector('#btn-add-prod').onclick = () => {
+    form.produtos.push(recalcular({ produto_id: '', modo: 'diluido', dose_unidade: 'ml', calda_unidade: 'L', diluente: 'água', prazo_assistencia_dias: garantia() }));
+    redesenhar();
+  };
+  $app.querySelectorAll('[data-remover]').forEach(b => b.onclick = () => { form.produtos.splice(Number(b.dataset.remover), 1); form.copiados.delete('produto:' + b.dataset.remover); redesenhar(); });
+  $app.querySelectorAll('[data-p]').forEach(el => {
+    const estrutural = el.type === 'radio' || el.tagName === 'SELECT';
+    el.addEventListener(estrutural ? 'change' : 'input', () => {
+      const i = Number(el.dataset.p), k = el.dataset.k, it = form.produtos[i];
+      it[k] = el.inputMode === 'decimal' ? el.value.replace(',', '.') : el.value;
+      if (k === 'produto_id') {
+        const p = ap.produtos.find(x => x.id === el.value) || {};
+        Object.assign(it, { produto_nome: p.nome || '', concentracao_produto: p.concentracao || '', praga_alvo: it.praga_alvo || p.praga_alvo || '',
+          unidade_medida: it.unidade_medida || p.unidade_medida || '', prazo_assistencia_dias: it.prazo_assistencia_dias || garantia() });
+      }
+      recalcular(it);
+      tirarDestaque('produto:' + i);
+      if (estrutural) { redesenhar(); return; }
+      const saida = $app.querySelector(`[data-saida="${i}"]`);
+      if (saida) saida.textContent = it.concentracao_uso;
+      const previa = $app.querySelector(`[data-previa="${i}"] b`);
+      if (previa) previa.textContent = it.observacoes_diluicao || '—';
+    });
+  });
+
+  // Croqui
+  const arq = $app.querySelector('#arq-croqui');
+  if (arq) arq.onchange = async () => {
+    const file = arq.files[0];
+    if (!file) return;
+    if (file.size > 4 * 1024 * 1024) { alert('Imagem grande demais (máximo 4 MB).'); return; }
+    try {
+      avisar('Enviando o croqui…', 20000);
+      const r = await api('locais_cliente.enviar_croqui', { local_id: local.id, base64: await blobParaBase64(file), hash: await sha256Bytes(file) });
+      Object.assign(local, { croqui_arquivo_id: r.arquivo_id, croqui_hash: r.hash, croqui_atualizado_em: r.atualizado_em });
+      avisar('Croqui gravado no cadastro do endereço.'); redesenhar();
+    } catch (e) { alert(e.message); }
+  };
+  const ver = $app.querySelector('#btn-ver-croqui');
+  if (ver) ver.onclick = async () => {
+    try { const r = await api('locais_cliente.obter_croqui', { local_id: local.id }); const img = $app.querySelector('#img-croqui'); img.src = 'data:image/*;base64,' + r.base64; img.hidden = false; }
+    catch (e) { alert(e.message); }
+  };
+
+  // Copiar da última OS deste endereço
+  const copiar = $app.querySelector('#btn-copiar');
+  if (copiar) copiar.onclick = async () => {
+    try {
+      const todas = estado.ordens.length ? estado.ordens : (estado.ordens = await api('ordens_servico.listar'));
+      const anterior = todas.filter(o => o.local_id === form.local_id && o.status !== 'cancelada')
+        .sort((a, b) => b.data_agendada.localeCompare(a.data_agendada))[0];
+      if (!anterior) { alert('Não há OS anterior neste endereço.'); return; }
+      form.copiados = new Set();
+      for (const k of CAMPOS_COPIAVEIS) {
+        const v = k === 'pragas' ? lerJson(anterior.pragas, []) : anterior[k];
+        if (v === '' || v == null || (Array.isArray(v) && !v.length)) continue;
+        form[k] = v; form.copiados.add(k);
+      }
+      form.produtos = lerJson(anterior.produtos_previstos, []).map(p => recalcular({ ...p }));
+      form.produtos.forEach((_, i) => form.copiados.add('produto:' + i));
+      form.copiada_de_os_id = anterior.id; form.copiadoDe = anterior.data_agendada;
+      redesenhar();
+    } catch (e) { alert(e.message); }
+  };
+
+  $app.querySelector('#btn-cancelar').onclick = () => telaAgenda();
+  $app.querySelector('#btn-salvar').onclick = () => salvarOs(cliente, local);
+}
+
+async function salvarOs(cliente, local) {
+  if (form.copiados.size) {
+    const nomes = [...form.copiados].map(k => k.startsWith('produto:') ? 'Produto ' + (Number(k.split(':')[1]) + 1) : ROTULOS[k] || k);
+    alert('Revise os campos copiados antes de salvar:\n\n• ' + nomes.join('\n• '));
+    $app.querySelector('.copiado')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
+  const faltam = [];
+  if (!cliente) faltam.push('cliente');
+  if (!local) faltam.push('endereço');
+  if (!form.tecnico_id) faltam.push('técnico');
+  if (!form.data_agendada) faltam.push('data');
+  if (!form.tipos_servico) faltam.push('serviço');
+  form.produtos.forEach((p, i) => {
+    if (!p.produto_id) faltam.push(`produto ${i + 1}: escolha o produto`);
+    if (p.modo !== 'pronto_uso' && (!(Number(p.dose_produto) > 0) || !(Number(p.volume_calda) > 0))) faltam.push(`produto ${i + 1}: diluição`);
+    if (!String(p.concentracao_uso || '').trim()) faltam.push(`produto ${i + 1}: concentração de uso`);
+    if (!(Number(p.quantidade_prevista) > 0) || !p.unidade_medida) faltam.push(`produto ${i + 1}: quantidade prevista e unidade`);
+  });
+  const pend = pendencias(form, cliente || {}, local || {});
+  if (form.mapeamento_iscas === 'sim' && local && !local.croqui_hash) pend.push('croqui do mapeamento de iscas');
+  faltam.push(...pend);
+  if (faltam.length) { alert('Falta preencher:\n\n• ' + faltam.join('\n• ')); return; }
+
+  const b = $app.querySelector('#btn-salvar'); b.disabled = true; b.textContent = 'Salvando…';
+  try {
+    if (cliente && !RAMOS[cliente.ramo_atividade]) {
+      await api('clientes.atualizar', { id: cliente.id, ramo_atividade: form.ramo_atividade, ramo_atividade_outro: form.ramo_atividade_outro });
+      cliente.ramo_atividade = form.ramo_atividade; cliente.ramo_atividade_outro = form.ramo_atividade_outro;
+    }
+    const dados = {
+      cliente_id: form.cliente_id, local_id: form.local_id, tecnico_id: form.tecnico_id, data_agendada: form.data_agendada, hora_agendada: form.hora_agendada,
+      tipos_servico: form.tipos_servico, observacoes: form.observacoes, contato_nome: form.contato_nome, contato_telefone: form.contato_telefone,
+      tipo_avaliacao: form.tipo_avaliacao, data_avaliacao: form.data_avaliacao,
+      area_interna_descricao: form.area_interna_descricao, area_interna_m2: form.area_interna_m2,
+      area_externa_descricao: form.area_externa_descricao, area_externa_m2: form.area_externa_m2, areas_vicinais: form.areas_vicinais,
+      pragas: form.pragas, pragas_outros: form.pragas_outros, outras_especies: form.outras_especies,
+      parecer_modelo_id: form.parecer_modelo_id, parecer_texto: form.parecer_texto,
+      produtos_previstos: form.produtos.map(p => ({
+        produto_id: p.produto_id, praga_alvo: p.praga_alvo, prazo_assistencia_dias: p.prazo_assistencia_dias, modo: p.modo,
+        dose_produto: p.dose_produto, dose_unidade: p.dose_unidade, volume_calda: p.volume_calda, calda_unidade: p.calda_unidade, diluente: p.diluente,
+        concentracao_produto: p.concentracao_produto, concentracao_uso: p.concentracao_uso, concentracao_calculada: p.concentracao_calculada,
+        observacoes: p.observacoes, observacoes_diluicao: p.observacoes_diluicao, quantidade_prevista: p.quantidade_prevista, unidade_medida: p.unidade_medida
+      })),
+      mapeamento_iscas: form.mapeamento_iscas, copiada_de_os_id: form.copiada_de_os_id
+    };
+    if (form.id) await api('ordens_servico.atualizar', { id: form.id, ...dados });
+    else await api('ordens_servico.criar', { ...dados, origem: 'painel' });
+    estado.ordens = [];
+    avisar('OS salva. O técnico recebe no celular na próxima atualização.');
+    telaAgenda();
+  } catch (e) { alert(e.message); b.disabled = false; b.textContent = 'Salvar OS'; }
+}
+
+// ---------------------------------------------------------------------------
+// Configurações: responsável pela avaliação prévia
+
+async function telaConfig() {
+  moldura('config', '<p class="carregando">Carregando…</p>');
+  try { if (!estado.apoio) await carregarBase(); } catch (e) { moldura('config', `<div class="erro">${esc(e.message)}</div>`); return; }
+  const av = estado.apoio.avaliador;
+  let nova = null; // { blob, hash }
+  const desenhar = () => {
+    moldura('config', `
+      <h2 class="secao">Configurações</h2>
+      <section class="bloco">
+        <h3>Responsável pela avaliação prévia (sai em todas as FAES)</h3>
+        <div class="grade-2">
+          <label class="campo"><span>Nome *</span><input id="av-nome" value="${esc(av.nome)}"></label>
+          <label class="campo"><span>Função *</span><input id="av-funcao" value="${esc(av.funcao)}"></label>
+        </div>
+        <p class="suave">Na FAES: <b>Responsável pela avaliação prévia: <span id="av-previa">${esc(av.nome)} — Função: ${esc(av.funcao)}</span></b></p>
+        <h3>Assinatura</h3>
+        <div class="assinatura-cadastrada">
+          ${nova ? '<img id="av-img-nova" alt="Assinatura nova">' : av.assinatura_png_base64 ? `<img alt="Assinatura cadastrada" src="data:image/png;base64,${av.assinatura_png_base64}">` : '<p class="falta">Nenhuma assinatura cadastrada ainda.</p>'}
+        </div>
+        <p class="suave">${nova ? 'Assinatura nova (ainda não salva).' : av.assinatura_hash ? 'Cadastrada em ' + fmtData(av.assinatura_em) + '. É aplicada automaticamente em todas as FAES.' : ''}</p>
+        <div class="acoes linha">
+          <button type="button" class="btn btn-claro" id="av-assinar">${av.assinatura_hash || nova ? 'Assinar de novo' : 'Assinar agora'}</button>
+          <label class="btn btn-claro arquivo">Enviar imagem (PNG)<input type="file" accept="image/png" id="av-arquivo" hidden></label>
+        </div>
+        <button type="button" class="btn btn-verde" id="av-salvar">Salvar</button>
+        <p class="suave">Uma FAES já assinada continua com a assinatura da época. A nova vale para as próximas.</p>
+      </section>`);
+    if (nova) $app.querySelector('#av-img-nova').src = URL.createObjectURL(nova.blob);
+    const previa = () => { $app.querySelector('#av-previa').textContent = `${$app.querySelector('#av-nome').value.trim()} — Função: ${$app.querySelector('#av-funcao').value.trim()}`; };
+    $app.querySelector('#av-nome').oninput = previa;
+    $app.querySelector('#av-funcao').oninput = previa;
+    const guardarCampos = () => { av.nome = $app.querySelector('#av-nome').value.trim(); av.funcao = $app.querySelector('#av-funcao').value.trim(); };
+    $app.querySelector('#av-assinar').onclick = async () => {
+      guardarCampos();
+      const r = await pedirAssinatura({ titulo: 'Assinatura do responsável pela avaliação prévia', pedirNome: false, nome: av.nome });
+      if (!r) return;
+      nova = { blob: r.blob, hash: await sha256Bytes(r.blob) };
+      desenhar();
+    };
+    $app.querySelector('#av-arquivo').onchange = async e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      guardarCampos();
+      nova = { blob: file, hash: await sha256Bytes(file) };
+      desenhar();
+    };
+    $app.querySelector('#av-salvar').onclick = async () => {
+      guardarCampos();
+      if (!av.assinatura_hash && !nova) { alert('Assine (ou envie a imagem da assinatura) antes de salvar.'); return; }
+      const b = $app.querySelector('#av-salvar'); b.disabled = true; b.textContent = 'Salvando…';
+      try {
+        const dados = { nome: av.nome, funcao: av.funcao };
+        if (nova) Object.assign(dados, { base64: await blobParaBase64(nova.blob), hash: nova.hash });
+        estado.apoio.avaliador = await api('config.avaliador_salvar', dados);
+        avisar('Salvo. As próximas FAES saem com estes dados e esta assinatura.');
+        telaConfig();
+      } catch (err) { alert(err.message); b.disabled = false; b.textContent = 'Salvar'; }
+    };
+  };
+  desenhar();
+}
+
+// ---------------------------------------------------------------------------
+
+async function iniciarPainel() {
+  try { await carregarBase(); } catch (e) { if (estado.sessao) moldura('agenda', `<div class="erro">${esc(e.message)}</div>`); return; }
+  telaAgenda();
+}
+
+if (estado.sessao && estado.sessao.token) iniciarPainel(); else telaLogin();
