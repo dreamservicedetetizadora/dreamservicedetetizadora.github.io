@@ -90,13 +90,15 @@ function novoDesenho(jsPDF, marcaDagua) {
     const endereco = [[emp.endereco, emp.numero].filter(Boolean).join(', '), emp.complemento, emp.bairro, [emp.municipio, emp.uf].filter(Boolean).join('/'), emp.cep ? 'CEP ' + emp.cep : ''].filter(Boolean).join(' — ');
     const contato = [emp.telefone ? 'Telefone' + (emp.whatsapp && emp.whatsapp === emp.telefone ? '/WhatsApp ' : ' ') + emp.telefone : '',
       emp.whatsapp && emp.whatsapp !== emp.telefone ? 'WhatsApp ' + emp.whatsapp : '', emp.email, emp.site, emp.instagram ? 'Instagram ' + emp.instagram : ''].filter(Boolean).join(' · ');
-    const registros = ['CNPJ ' + (emp.cnpj || ''), emp.inscricao_municipal ? 'Inscrição Municipal ' + emp.inscricao_municipal : '',
-      emp.cadastro_estadual ? 'Cadastro Estadual ' + emp.cadastro_estadual : '', emp.lmr ? 'LMR ' + emp.lmr : ''].filter(x => x && x !== 'CNPJ ').join(' · ');
-    const licencas = [emp.licenca_sanitaria ? 'Licença Sanitária ' + emp.licenca_sanitaria + (emp.licenca_sanitaria_validade ? ' (val. ' + fmtData(emp.licenca_sanitaria_validade) + ')' : '') : '',
-      emp.licenca_ambiental ? 'Licença Ambiental ' + emp.licenca_ambiental + (emp.licenca_ambiental_validade ? ' (val. ' + fmtData(emp.licenca_ambiental_validade) + ')' : '') : ''].filter(Boolean).join(' · ');
+    const registros = ['CNPJ ' + (emp.cnpj || ''), emp.inscricao_municipal ? 'Inscrição Municipal ' + emp.inscricao_municipal : ''].filter(x => x && x !== 'CNPJ ').join(' · ');
+    const licencas = [
+      emp.licenca_sanitaria ? 'Alvará Sanitário nº ' + emp.licenca_sanitaria + (emp.licenca_sanitaria_validade ? ' (validade ' + fmtData(emp.licenca_sanitaria_validade) + ')' : '') : '',
+      emp.cadastro_estadual ? 'Cadastro Estadual (VISA/SESA-ES) nº ' + emp.cadastro_estadual + (emp.cadastro_estadual_validade ? ' (vigência ' + (emp.cadastro_estadual_inicio ? fmtData(emp.cadastro_estadual_inicio) + ' a ' : 'até ') + fmtData(emp.cadastro_estadual_validade) + ')' : '') : '',
+      emp.licenca_ambiental ? 'Licença Ambiental (LMR) nº ' + emp.licenca_ambiental + (emp.licenca_ambiental_validade ? ' (validade ' + fmtData(emp.licenca_ambiental_validade) + ')' : '') : ''
+    ].filter(Boolean).join('\n');
     d.linha([
       { w: 0.28, img: logo || null, imgH: 20, semImagem: '' },
-      { w: 0.72, rotulo: [emp.razao_social, emp.nome_fantasia].filter(Boolean).join(' / '), tamRotulo: 10, texto: [registros, endereco, contato, licencas].filter(Boolean).join('\n'), tam: 8.5 }
+      { w: 0.72, rotulo: [emp.nome_exibicao || emp.nome_fantasia, emp.razao_social].filter(Boolean).join(' — '), tamRotulo: 10, texto: [registros, endereco, contato, licencas].filter(Boolean).join('\n'), tam: 8.5 }
     ], { minH: 24 });
   };
   d.fotos = (fotos, imagensFotos, rotuloDoc) => {
@@ -153,7 +155,7 @@ export function gerarPdfFaes({ jsPDF, c, hash, apoio, assinaturas = {}, imagens 
   const cisterna = caixa && c.servico_reservatorio === 'cisterna';
   const emp = (apoio.emissores && apoio.emissores.dream) || apoio.empresa || {};
   const rt = apoio.rt || null;
-  const rtTexto = rt ? `${rt.nome}${rt.registro_conselho ? ' — ' + rt.registro_conselho : ''}` : '(Responsável Técnico não cadastrado)';
+  const rtTexto = rt ? [rt.nome, rt.funcao, rt.registro_conselho].filter(Boolean).join(' — ') : '(Responsável Técnico não cadastrado)';
   const rtImg = imagens.rt || null; // só existe quando o próprio RT cadastrou e autorizou
   const rtAprovou = c.parecer && c.parecer.alterado === 'nao' && rt;
   const assRtFaes = rtAprovou ? rtImg : null;
@@ -234,7 +236,10 @@ export function gerarPdfFaes({ jsPDF, c, hash, apoio, assinaturas = {}, imagens 
   const cab = ['Nome comum do produto / Ingrediente ativo', 'Grupo químico', 'Praga alvo', 'Prazo de assistência (dias)', 'Concentração de uso', 'Observações (diluição)', 'Quantidade utilizada'];
   linha(cab.map((t, i) => ({ w: col[i], texto: t, tam: 7.5, estilo: 'bold', fundo: CINZA_CAB })));
   const produtos = c.produtos || [];
-  if (!produtos.length) linha([{ w: 1, texto: 'Nenhum produto aplicado.', tam: 8.5, estilo: 'italic' }]);
+  if (caixa && !produtos.length) {
+    linha([{ w: 1, texto: 'Não se aplica — limpeza e higienização de reservatório.', tam: 9, estilo: 'bold' }]);
+    linha([{ w: 0.5, rotulo: 'Prazo de assistência:', texto: (c.prazo_assistencia_dias || '180') + ' dias', tam: 9 }, { w: 0.5, rotulo: 'Próxima limpeza:', texto: fmtData(c.proxima_limpeza), tam: 9 }]);
+  } else if (!produtos.length) linha([{ w: 1, texto: 'Nenhum produto aplicado.', tam: 8.5, estilo: 'italic' }]);
   produtos.forEach(p => linha([
     { w: col[0], texto: [p.produto_nome, p.ingrediente_ativo].filter(Boolean).join('\n'), tam: 8 },
     { w: col[1], texto: p.grupo_quimico || '', tam: 8 },
@@ -363,7 +368,7 @@ export function gerarPdfFaes({ jsPDF, c, hash, apoio, assinaturas = {}, imagens 
     (rtImg ? ' Assinatura cadastrada e autorizada pelo próprio RT.' : ' Assinatura do RT ainda não autorizada por ele no sistema.')]);
   d.registroAssinaturas(regs, `FAES ${numero} — ${cli.nome || ''}.`, hash);
   d.linha([{ w: 1, texto: 'Documento gerado eletronicamente pelo Sistema Dream Service. Assinaturas colhidas na tela do aparelho do controlador de pragas.', tam: 7.5, estilo: 'italic' }]);
-  d.rodape(`FAES ${numero} — ${emp.nome_fantasia || emp.razao_social || ''} — integridade ${String(hash).slice(0, 16)}…`);
+  d.rodape(`FAES ${numero} — ${emp.nome_exibicao || emp.nome_fantasia || emp.razao_social || ''} — integridade ${String(hash).slice(0, 16)}…`);
   return d.doc.output('arraybuffer');
 }
 

@@ -892,14 +892,10 @@ function prepararCaixa(f, p, apoio) {
     cuidados_cliente: String(T.cuidados_cliente || '').split('\n').filter(l => /CAIXAS? D'ÁGUA|INTOXICA/i.test(l)).join('\n'),
     mapeamento_iscas: 'nao'
   });
-  // água sanitária: concentração e diluição fixas da OS (1 L para 1.000 L); a quantidade é informada pelo técnico
-  d.produtos.forEach((it, i) => {
-    const prev = (p.produtos_previstos || [])[i] || {};
-    it.concentracao_uso = prev.concentracao_uso || '1 L para 1.000 L de água';
-    it.observacoes_diluicao = prev.observacoes_diluicao || 'Uso de 1 L de água sanitária para cada 1.000 L de água retida no reservatório (cerca de 10 cm no fundo).';
-    it.concentracao_calculada = 'nao'; it.quantidade = ''; it.confirmado = false;
-    if (!['L', 'ml'].includes(it.unidade_medida)) it.unidade_medida = 'ml';
-  });
+  // FAES de caixa d'água/cisterna não registra produto nem gera saída de estoque (decisão de 30/11/2026)
+  d.produtos = [];
+  const tipoServ = (apoio.tipos_servico || []).find(t => (cisterna ? /cisterna/i : /caixa/i).test(t.nome));
+  d.prazo_assistencia_dias = (tipoServ && tipoServ.garantia_dias) || '180';
 }
 
 function completarCaixa(f, c) {
@@ -913,7 +909,7 @@ function completarCaixa(f, c) {
     tipo_documento: 'faes_caixa', servico_reservatorio: d.servico_reservatorio, reservatorios: res,
     nao_conformidades: d.nao_conformidades.filter(n => s(n.titulo)).map(n => ({ titulo: s(n.titulo), acao: preencherTextoCaixa(s(n.acao), ctx) })),
     nr33: d.servico_reservatorio === 'cisterna' ? { pet_numero: s(d.nr33.pet_numero), supervisor: s(d.nr33.supervisor), vigia: s(d.nr33.vigia) } : null,
-    proxima_limpeza: proxima,
+    proxima_limpeza: proxima, prazo_assistencia_dias: s(d.prazo_assistencia_dias || '180'), produtos: [],
     textos_documento: {
       memorial: preencherTextoCaixa(T.procedimento, ctx), informativo: s(T.informativo),
       garantia: preencherTextoCaixa(T.garantia, ctx), sem_nao_conformidade: s(T.sem_nao_conformidade)
@@ -976,9 +972,6 @@ function problemasCaixa(f) {
   d.reservatorios.forEach((r, i) => {
     if (!numeroPositivo(r.capacidade_l) || !(parseInt(r.quantidade, 10) >= 1) || !r.material) p.push(`reservatório ${i + 1}: quantidade, material e capacidade`);
   });
-  const usados = d.produtos.filter(x => x.usado);
-  if (!usados.length) p.push('água sanitária utilizada');
-  usados.forEach(it => { if (!numeroPositivo(it.quantidade) || !it.unidade_medida) p.push(`${it.produto_nome || 'água sanitária'}: quantidade utilizada (L ou mL)`); });
   if (d.servico_reservatorio === 'cisterna' && (!s(d.nr33.pet_numero) || !s(d.nr33.supervisor) || !s(d.nr33.vigia))) p.push('NR-33: nº da permissão de entrada, supervisor e vigia');
   return p.concat(problemasFotos(f));
 }
@@ -1021,16 +1014,6 @@ function htmlEspecifico(f, apoio) {
         <label class="campo"><span>Capacidade de cada uma (litros) *</span><input inputmode="decimal" data-res="${i}" data-k="capacidade_l" value="${esc(fmtNum(r.capacidade_l))}"></label>
       </div>`).join('')}
       <button type="button" class="btn btn-claro" data-res-add>+ Reservatório</button>
-    </section>
-    <section class="bloco faes-form">
-      <h2>Água sanitária utilizada</h2>
-      <p class="suave">Concentração de uso: <b>1 L para 1.000 L de água</b>, sobre a água retida no fundo (cerca de 10 cm), não sobre a capacidade. Informe a quantidade que usou: ela vai para a FAES e para o estoque.</p>
-      ${d.produtos.filter(x => x.usado).map(it => { const i = d.produtos.indexOf(it); return `<div class="item-produto ${numeroPositivo(it.quantidade) ? 'confirmado' : ''}">
-        <strong>${esc(it.produto_nome)}</strong>
-        <div class="duas-colunas">
-          <label class="campo"><span>Quantidade utilizada *</span><input inputmode="decimal" data-qtd-caixa="${i}" value="${esc(fmtNum(it.quantidade))}"></label>
-          <label class="campo"><span>Unidade *</span><select data-un-caixa="${i}">${['ml', 'L'].map(u => `<option ${it.unidade_medida === u ? 'selected' : ''}>${u}</option>`).join('')}</select></label>
-        </div></div>`; }).join('') || '<p class="aviso-laranja">A OS não tem a água sanitária: avise o escritório.</p>'}
     </section>
     ${cisterna ? `<section class="bloco faes-form">
       <h2>NR-33 — espaço confinado</h2>
@@ -1100,7 +1083,8 @@ function htmlResumo(c) {
     <span>Concentração de uso: <b>${esc(p.concentracao_uso)}</b></span>
     <span class="qtd">Quantidade utilizada: ${esc(fmtNum(p.quantidade))} ${esc(p.unidade_medida)}</span></div>`).join('') || '<p>Nenhum produto aplicado.</p>';
   if (c.tipo_documento === 'faes_caixa') {
-    return `<div class="rev-linha"><span>Reservatórios</span><strong>${esc(resumoReservatorios(c.reservatorios))}</strong></div>${produtos}
+    return `<div class="rev-linha"><span>Reservatórios</span><strong>${esc(resumoReservatorios(c.reservatorios))}</strong></div>
+      <div class="rev-linha"><span>Produtos</span><strong>Não se aplica — limpeza e higienização de reservatório</strong></div>
       <div class="rev-linha"><span>Não conformidades</span><strong>${c.nao_conformidades.length || 'nenhuma'}</strong></div>
       <div class="rev-linha"><span>Próxima limpeza</span><strong>${esc(fmtData(c.proxima_limpeza))}</strong></div>`;
   }

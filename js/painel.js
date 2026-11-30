@@ -145,7 +145,6 @@ function pendenciasOutros(tipo, f, cliente, local) {
   if (!String(f.parecer_texto || '').trim()) p.push('parecer');
   if (!['caixa', 'cisterna'].includes(f.servico_reservatorio)) p.push('caixa d\'água ou cisterna');
   if (!(f.reservatorios || []).length) p.push('reservatórios');
-  if (!(f.produtos || []).length) p.push('produto (água sanitária)');
   if (f.servico_reservatorio === 'cisterna' && (!f.nr33_supervisor || !f.nr33_vigia)) p.push('supervisor de entrada e vigia (NR-33)');
   return p;
 }
@@ -160,13 +159,6 @@ const MATERIAIS = ['Polietileno', 'Fibra de vidro', 'Concreto', 'Fibrocimento', 
 function catalogoNc() {
   return String((estado.apoio.textos && estado.apoio.textos.caixa_nao_conformidades) || '').split('\n').map(l => l.trim()).filter(l => l.includes('→'))
     .map(l => { const i = l.indexOf('→'); return { titulo: l.slice(0, i).trim(), acao: l.slice(i + 1).trim() }; });
-}
-function produtoAgua(id) {
-  const p = estado.apoio.produtos.find(x => x.id === id) || {};
-  return { produto_id: id, produto_nome: p.nome || '', praga_alvo: '', prazo_assistencia_dias: '180', modo: 'diluido', dose_produto: '1', dose_unidade: 'L',
-    volume_calda: '1000', calda_unidade: 'L', diluente: 'água', concentracao_produto: p.concentracao || '', concentracao_uso: '1 L para 1.000 L de água',
-    concentracao_calculada: 'nao', observacoes: '', observacoes_diluicao: 'Uso de 1 L de água sanitária para cada 1.000 L de água retida no reservatório (cerca de 10 cm no fundo).',
-    quantidade_prevista: '', unidade_medida: 'ml' };
 }
 
 const lerJson = (t, padrao) => { if (Array.isArray(t)) return t; try { return JSON.parse(t || ''); } catch { return padrao; } };
@@ -390,7 +382,6 @@ async function desenharOs() {
       <p class="${parecerAprovado ? 'assinado ok' : 'aviso-laranja'}">${parecerAprovado ? '✓ Modelo aprovado pelo RT, sem alteração: a FAES sai aprovada.'
         : 'Parecer sem modelo aprovado (ou alterado): a FAES ficará aguardando a aprovação do RT.'}</p>
     </section>` : ''}
-    ${tipo === 'faes_caixa' ? htmlAguaSanitaria() : ''}
     ${tipo === 'faes_pragas' ? `<section class="bloco">
       <h3>FAES — 6. Produtos previstos (quantidade, diluição, concentração e observações)</h3>
       <p class="suave">O técnico confirma ou corrige a quantidade utilizada no local. A quantidade confirmada vai para a FAES e para o estoque.</p>
@@ -530,8 +521,6 @@ function ligarEventosOs(cliente, local) {
     else form.nao_conformidades = form.nao_conformidades.filter(n => n.titulo !== c.titulo);
     tirarDestaque('nao_conformidades');
   });
-  const agua = $app.querySelector('[data-agua]');
-  if (agua) agua.onchange = () => { form.produtos = agua.value ? [produtoAgua(agua.value)] : []; tirarDestaque('produto:0'); redesenhar(); };
   $app.querySelectorAll('[data-jardim]').forEach(el => el.onchange = () => {
     form.tipos_servico = [...$app.querySelectorAll('[data-jardim]:checked')].map(x => x.dataset.jardim).join('; ');
     tirarDestaque('tipos_servico');
@@ -613,7 +602,7 @@ async function salvarOs(cliente, local) {
         dose_produto: p.dose_produto, dose_unidade: p.dose_unidade, volume_calda: p.volume_calda, calda_unidade: p.calda_unidade, diluente: p.diluente,
         concentracao_produto: p.concentracao_produto, concentracao_uso: p.concentracao_uso, concentracao_calculada: p.concentracao_calculada,
         observacoes: p.observacoes, observacoes_diluicao: p.observacoes_diluicao, quantidade_prevista: p.quantidade_prevista, unidade_medida: p.unidade_medida
-      })).filter(() => tipo !== 'comprovante_jardim'),
+      })).filter(() => tipo === 'faes_pragas'),
       mapeamento_iscas: tipo === 'faes_pragas' ? form.mapeamento_iscas : 'nao', copiada_de_os_id: form.copiada_de_os_id,
       tipo_documento: tipo, servico_reservatorio: tipo === 'faes_caixa' ? form.servico_reservatorio : '',
       reservatorios: tipo === 'faes_caixa' ? form.reservatorios : [], nao_conformidades: tipo === 'faes_caixa' ? form.nao_conformidades : [],
@@ -716,9 +705,12 @@ const CAMPOS_EMP = [
   ['endereco', 'Endereço (rua/avenida)', 'text'], ['numero', 'Número', 'text'], ['complemento', 'Complemento', 'text'],
   ['bairro', 'Bairro', 'text'], ['municipio', 'Município', 'text'], ['uf', 'UF', 'text'], ['cep', 'CEP', 'text'],
   ['telefone', 'Telefone', 'tel'], ['whatsapp', 'WhatsApp', 'tel'], ['email', 'E-mail', 'email'], ['site', 'Site', 'text'],
-  ['licenca_sanitaria', 'Licença Sanitária (nº)', 'text'], ['licenca_sanitaria_validade', 'Validade da Licença Sanitária', 'date'],
-  ['licenca_ambiental', 'Licença Ambiental (nº)', 'text'], ['licenca_ambiental_validade', 'Validade da Licença Ambiental', 'date'],
-  ['inscricao_municipal', 'Inscrição municipal', 'text'], ['cadastro_estadual', 'Cadastro estadual', 'text'], ['lmr', 'LMR (nº)', 'text'],
+  ['nome_exibicao', 'Nome usado nos documentos', 'text'],
+  ['licenca_sanitaria', 'Alvará Sanitário nº (com o órgão)', 'text'], ['licenca_sanitaria_validade', 'Validade do Alvará Sanitário', 'date'],
+  ['cadastro_estadual', 'Cadastro Estadual (VISA/SESA-ES) nº', 'text'], ['cadastro_estadual_inicio', 'Cadastro Estadual — início da vigência', 'date'],
+  ['cadastro_estadual_validade', 'Cadastro Estadual — fim da vigência', 'date'],
+  ['licenca_ambiental', 'Licença Ambiental (LMR) nº', 'text'], ['licenca_ambiental_validade', 'Validade da Licença Ambiental (LMR)', 'date'],
+  ['inscricao_municipal', 'Inscrição municipal', 'text'], ['instagram', 'Instagram', 'text'],
   ['telefone_ceatox', 'Telefone do Centro de Informação Toxicológica (sai no rodapé da FAES)', 'tel']
 ];
 
@@ -740,6 +732,7 @@ function desenharEmpresa() {
   alvo.innerHTML = `
     <section class="bloco">
       <h3>Dados da empresa (cabeçalho e rodapé da FAES)</h3>
+      ${avisosLicencas(emp)}
       <p class="suave">Preencha com os dados oficiais. Campo vazio não aparece no PDF.</p>
       <div class="grade-2">${CAMPOS_EMP.map(([k, r, t]) => `<label class="campo"><span>${esc(r)}</span><input type="${t}" data-emp="${k}" value="${esc(emp[k] || '')}"></label>`).join('')}</div>
       <button type="button" class="btn btn-verde" id="emp-salvar">Salvar dados da empresa</button>
@@ -864,16 +857,6 @@ function htmlCaixaPainel() {
     </section>`;
 }
 
-function htmlAguaSanitaria() {
-  const it = form.produtos[0];
-  return `<section class="bloco ${marca('produto:0')}" data-bloco="produto:0">
-      <h3>FAES — 6. Produto ${botaoConferir('produto:0')}</h3>
-      <label class="campo"><span>Água sanitária / hipoclorito de sódio *</span><select data-agua><option value="">Escolha no cadastro de produtos…</option>
-        ${estado.apoio.produtos.map(p => `<option value="${esc(p.id)}" ${it && it.produto_id === p.id ? 'selected' : ''}>${esc(p.nome)}</option>`).join('')}</select></label>
-      <p class="suave">Concentração de uso: <b>1 L para 1.000 L de água</b> (sobre a água retida no fundo, cerca de 10 cm). Prazo de assistência: 180 dias.
-        A <b>quantidade utilizada</b> é informada pelo técnico no celular e vai para a FAES e para o estoque.</p>
-    </section>`;
-}
 
 function htmlJardimPainel() {
   const ap = estado.apoio;
@@ -993,4 +976,26 @@ async function telaConfigRt() {
     };
   };
   desenhar();
+}
+
+/** Aviso quando faltam 90 dias (ou menos) para vencer uma licença; o alvará deve ser protocolado 60 dias antes. */
+function avisosLicencas(emp) {
+  const hojeIso = hoje();
+  const dias = iso => Math.round((new Date(iso + 'T12:00:00Z') - new Date(hojeIso + 'T12:00:00Z')) / 86400000);
+  const menos = (iso, n) => { const d = new Date(iso + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - n); return d.toISOString().slice(0, 10); };
+  const itens = [
+    ['Alvará Sanitário', emp.licenca_sanitaria_validade, true],
+    ['Cadastro Estadual (VISA/SESA-ES)', emp.cadastro_estadual_validade, false],
+    ['Licença Ambiental (LMR)', emp.licenca_ambiental_validade, false]
+  ].filter(([, v]) => /^\d{4}-\d{2}-\d{2}$/.test(v || ''));
+  const avisos = itens.map(([nome, v, alvara]) => {
+    const n = dias(v);
+    if (n > 90) return '';
+    const protocolo = alvara ? ` Protocolar a renovação até <b>${fmtData(menos(v, 60))}</b> (60 dias antes).` : '';
+    return n < 0 ? `<p class="erro">⚠ ${esc(nome)} <b>vencido</b> desde ${fmtData(v)}.${protocolo}</p>`
+      : `<p class="aviso-laranja">⚠ ${esc(nome)} vence em <b>${n} dia(s)</b> (${fmtData(v)}).${protocolo}</p>`;
+  }).join('');
+  const semData = [['Alvará Sanitário', emp.licenca_sanitaria, emp.licenca_sanitaria_validade], ['Licença Ambiental (LMR)', emp.licenca_ambiental, emp.licenca_ambiental_validade]]
+    .filter(([, num, v]) => !num || !v).map(([nome]) => nome);
+  return avisos + (semData.length ? `<p class="suave">Sem número ou validade cadastrados: ${esc(semData.join(', '))}.</p>` : '');
 }
