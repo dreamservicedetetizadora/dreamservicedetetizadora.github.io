@@ -5,7 +5,7 @@ import { chamarApi, ErroRede } from './api.js';
 import * as db from './db.js';
 import { telaFaes, iniciarFaes, faesDaOs, garantirNumeros, numerosRestantes, bloqueiosDaOs, descartarRascunhoAntigo } from './faes.js';
 
-const VERSAO_APP = '0.5.3';
+const VERSAO_APP = '0.5.4';
 const RECARREGAR_APOIO_MS = 6 * 60 * 60 * 1000; // produtos/frases/modelos: a cada 6 horas (ou no Atualizar)
 const FUSO = 'America/Sao_Paulo';
 const INTERVALO_SINC_MS = 60 * 1000;

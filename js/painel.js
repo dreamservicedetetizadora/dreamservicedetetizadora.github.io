@@ -630,6 +630,13 @@ function desenharEmpresa() {
   const cuidados = (estado.apoio.textos && estado.apoio.textos.cuidados_cliente) || '';
   const ncs = (estado.apoio.textos && estado.apoio.textos.caixa_nao_conformidades) || '';
   const semNc = (estado.apoio.textos && estado.apoio.textos.caixa_sem_nao_conformidade) || '';
+  const T = estado.apoio.textos || {};
+  const TEXTOS_CAIXA = [
+    ['caixa_procedimento', 'Memorial — procedimento padrão (caixa d\'água)', 16],
+    ['cisterna_procedimento', 'Memorial — procedimento padrão (cisterna)', 16],
+    ['caixa_informativo_texto', 'Informativo pós-serviço — texto fixo', 4],
+    ['caixa_garantia', 'Garantia (caixa d\'água e cisterna)', 4]
+  ];
   alvo.innerHTML = `
     <section class="bloco">
       <h3>Dados da empresa (cabeçalho e rodapé da FAES)</h3>
@@ -656,6 +663,12 @@ function desenharEmpresa() {
       <button type="button" class="btn btn-verde" id="emp-ncs-salvar">Salvar lista</button>
     </section>
     <section class="bloco">
+      <h3>Caixa d'água e cisterna — textos do memorial, informativo e garantia</h3>
+      <p class="suave">Preenchidos sozinhos no documento: <b>[data]</b>, <b>[quantidade]</b>, <b>[material]</b>, <b>[capacidade]</b>, <b>[endereço]</b> e <b>[data + 6 meses]</b>.</p>
+      ${TEXTOS_CAIXA.map(([k, r, l]) => `<label class="campo"><span>${esc(r)}</span><textarea rows="${l}" data-texto="${k}">${esc(T[k] || '')}</textarea></label>
+        <button type="button" class="btn btn-pequeno btn-claro" data-salvar-texto="${k}">Salvar este texto</button>`).join('')}
+    </section>
+    <section class="bloco">
       <h3>Mensagem enviada ao cliente com o PDF</h3>
       <p class="suave">{cliente}, {numero} e {data} são trocados automaticamente.</p>
       <label class="campo"><textarea rows="3" id="emp-msg">${esc(msg)}</textarea></label>
@@ -680,6 +693,15 @@ function desenharEmpresa() {
       avisar('Logomarca salva.'); desenharEmpresa();
     } catch (err) { alert(err.message); }
   };
+  alvo.querySelectorAll('[data-salvar-texto]').forEach(b => b.onclick = async () => {
+    const k = b.dataset.salvarTexto;
+    b.disabled = true;
+    try {
+      const r = await api('config.texto_salvar', { chave: k, texto: alvo.querySelector(`[data-texto="${k}"]`).value });
+      estado.apoio.textos[k] = r.texto; avisar('Texto salvo.');
+    } catch (err) { alert(err.message); }
+    b.disabled = false;
+  });
   alvo.querySelector('#emp-ncs-salvar').onclick = async e => {
     const linhas = alvo.querySelector('#emp-ncs').value.split('\n').map(l => l.trim()).filter(Boolean);
     const ruins = linhas.filter(l => !l.includes('→'));
