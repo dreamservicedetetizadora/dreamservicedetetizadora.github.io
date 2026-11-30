@@ -36,7 +36,7 @@ export function conteudoParaPapel(c, papel) {
     for (const k of CAMPOS_SECOES_1_A_4) if (Object.prototype.hasOwnProperty.call(c, k)) r[k] = c[k];
     return r;
   }
-  if (papel === 'controlador') {
+  if (papel === 'controlador' || papel === 'executor') { // executor = funcionário do comprovante de jardinagem
     const r = { ...c };
     delete r.assinaturas;
     delete r.cliente_nome_legivel;

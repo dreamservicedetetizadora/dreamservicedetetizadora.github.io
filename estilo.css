@@ -272,3 +272,10 @@ body.painel main { max-width: 1040px; }
   .grade-diluicao { grid-template-columns: 1fr 90px; }
   .acoes.linha { grid-template-columns: 1fr; }
 }
+
+/* --- Caixa d'água / cisterna e jardinagem --- */
+.grade-reserv { display: grid; grid-template-columns: 2fr 1.2fr 1fr 0.7fr auto; gap: 10px; align-items: end; border-bottom: 1px solid var(--borda); padding-bottom: 6px; margin-bottom: 8px; }
+.nc { border: 2px solid var(--borda); border-radius: var(--raio); padding: 8px; margin-bottom: 8px; }
+.nc.marcada { border-color: var(--laranja); background: var(--laranja-claro); }
+.nc .opcao { border: 0; background: transparent; }
+@media (max-width: 760px) { .grade-reserv { grid-template-columns: 1fr 1fr; } }

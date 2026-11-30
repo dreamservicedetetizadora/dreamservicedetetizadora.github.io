@@ -3,9 +3,9 @@
 // guardada no celular (IndexedDB) e só sai da fila quando o servidor confirmar o recebimento.
 import { chamarApi, ErroRede } from './api.js';
 import * as db from './db.js';
-import { telaFaes, iniciarFaes, faesDaOs, garantirNumeros, numerosRestantes, bloqueiosDaOs, descartarRascunhoAntigo } from './faes.js';
+import { telaFaes, iniciarFaes, faesDaOs, garantirNumeros, garantirNumerosComprovante, numerosRestantes, bloqueiosDaOs, descartarRascunhoAntigo } from './faes.js';
 
-const VERSAO_APP = '0.5.4';
+const VERSAO_APP = '0.6.0';
 const RECARREGAR_APOIO_MS = 6 * 60 * 60 * 1000; // produtos/frases/modelos: a cada 6 horas (ou no Atualizar)
 const FUSO = 'America/Sao_Paulo';
 const INTERVALO_SINC_MS = 60 * 1000;
@@ -214,6 +214,9 @@ async function baixarApoioEReservarNumeros(forcar) {
       } else if (r.erro.codigo === 'NAO_AUTENTICADO') return sessaoExpirou();
     }
     await garantirNumeros(chamarApi, estado.sessao, Number((estado.apoio && estado.apoio.textos && estado.apoio.textos.numero_minimo) || 0));
+    // comprovante de jardinagem (Raízes Naturais): só reserva números se houver OS desse tipo
+    const temJardim = estado.servicos && estado.servicos.servicos.some(o => o.faes_previa && o.faes_previa.tipo_documento === 'comprovante_jardim');
+    if (temJardim) await garantirNumerosComprovante(chamarApi, estado.sessao);
     estado.numerosRestantes = await numerosRestantes(estado.sessao.usuario.id);
   } catch (e) {
     if (!(e instanceof ErroRede)) console.warn('Dados da FAES / números:', e.message);
@@ -425,7 +428,7 @@ function cartaoOs(osBruta) {
         <span class="hora">${esc(os.hora_agendada || '--:--')}</span>
         <span>
           ${temPendencia ? '<span class="etiqueta pend">Pendente de envio</span>' : ''}
-          ${estado.faesPorOs[os.id] ? `<span class="etiqueta">${estado.faesPorOs[os.id].status === 'rascunho' ? 'FAES em andamento' : 'FAES ' + esc(estado.faesPorOs[os.id].numero_formatado) + ' ✓'}</span>` : ''}
+          ${estado.faesPorOs[os.id] ? `<span class="etiqueta">${(estado.faesPorOs[os.id].tipo_documento === 'comprovante_jardim' ? 'Comprovante' : 'FAES') + (estado.faesPorOs[os.id].status === 'rascunho' ? ' em andamento' : ' ' + esc(estado.faesPorOs[os.id].numero_formatado) + ' ✓')}</span>` : ''}
           <span class="etiqueta ${esc(os.status)}">${esc(NOME_STATUS[os.status] || os.status)}</span>
         </span>
       </div>
@@ -486,9 +489,10 @@ function blocoVisita(os, id) {
   let p2, p3;
   if (travada) {
     p2 = '<p>Produtos, fotos e observação registrados.</p>';
-    p3 = `<p>FAES nº ${esc(f.numero_formatado)} gerada e travada.</p>
+    const nd = f.tipo_documento === 'comprovante_jardim' ? 'Comprovante' : 'FAES';
+    p3 = `<p>${nd} nº ${esc(f.numero_formatado)} ${nd === 'FAES' ? 'gerada e travada' : 'gerado e travado'}.</p>
       <p>Saída: ${os.saida_em ? esc(fmtDataHora(os.saida_em)) + situacao('saida') : '—'}</p>
-      <button class="btn btn-claro" id="btn-ver-faes" type="button">Ver FAES nº ${esc(f.numero_formatado)}</button>`;
+      <button class="btn btn-claro" id="btn-ver-faes" type="button">Ver ${nd} nº ${esc(f.numero_formatado)}</button>`;
   } else if (os.saida_em) {
     p2 = '<p class="suave">Não feita.</p>';
     p3 = `<p>Saída sem FAES: ${esc(fmtDataHora(os.saida_em))}${situacao('saida')}</p>`;

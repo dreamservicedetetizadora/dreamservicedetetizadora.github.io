@@ -76,7 +76,7 @@ function telaLogin(msg = '') {
 }
 
 function moldura(aba, corpo) {
-  const admin = estado.sessao.usuario.perfil === 'admin';
+  const admin = estado.sessao.usuario.perfil === 'admin' || estado.sessao.usuario.perfil === 'rt';
   $app.innerHTML = `
     <header class="topo topo-painel">
       <h1>Painel · ${esc(estado.sessao.usuario.nome.split(' ')[0])}</h1>
@@ -113,6 +113,8 @@ async function locaisDe(clienteId) {
 // O que falta para a FAES (mesma regra do servidor: Painel.js pendenciasFaesDaOs_)
 
 function pendencias(f, cliente = {}, local = {}) {
+  const tipo = f.tipo_documento || 'faes_pragas';
+  if (tipo !== 'faes_pragas') return pendenciasOutros(tipo, f, cliente, local);
   const p = [];
   const ramo = cliente.ramo_atividade || f.ramo_atividade;
   if (!RAMOS[ramo]) p.push('ramo de atividade do cliente');
@@ -125,6 +127,46 @@ function pendencias(f, cliente = {}, local = {}) {
   if (!String(f.parecer_texto || '').trim()) p.push('parecer');
   if (!['sim', 'nao'].includes(f.mapeamento_iscas)) p.push('mapeamento de iscas (sim ou não)');
   return p;
+}
+
+function pendenciasOutros(tipo, f, cliente, local) {
+  const p = [];
+  if (!local.endereco || !local.municipio) p.push('endereço e município');
+  if (!(f.contato_telefone || local.telefone_local || cliente.telefone)) p.push('telefone de contato');
+  if (tipo === 'comprovante_jardim') {
+    if (!String(f.tipos_servico || '').trim()) p.push('serviço(s) de jardinagem');
+    if (!(estado.apoio.residuos_destinos || []).includes(f.residuos_destino)) p.push('destino dos resíduos verdes');
+    return p;
+  }
+  const ramo = cliente.ramo_atividade || f.ramo_atividade;
+  if (!RAMOS[ramo]) p.push('ramo de atividade do cliente');
+  if (!TIPOS[f.tipo_avaliacao]) p.push('tipo de avaliação');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(f.data_avaliacao || '')) p.push('data da avaliação');
+  if (!String(f.parecer_texto || '').trim()) p.push('parecer');
+  if (!['caixa', 'cisterna'].includes(f.servico_reservatorio)) p.push('caixa d\'água ou cisterna');
+  if (!(f.reservatorios || []).length) p.push('reservatórios');
+  if (!(f.produtos || []).length) p.push('produto (água sanitária)');
+  if (f.servico_reservatorio === 'cisterna' && (!f.nr33_supervisor || !f.nr33_vigia)) p.push('supervisor de entrada e vigia (NR-33)');
+  return p;
+}
+
+const TIPOS_DOC = {
+  faes_pragas: 'FAES — controle de pragas (Dream Service)',
+  faes_caixa: 'FAES — limpeza de caixa d\'água ou cisterna (Dream Service)',
+  comprovante_jardim: 'Comprovante — jardinagem (Raízes Naturais)'
+};
+const TIPO_CURTO = { faes_pragas: 'FAES pragas', faes_caixa: 'FAES caixa/cisterna', comprovante_jardim: 'Jardinagem — Raízes' };
+const MATERIAIS = ['Polietileno', 'Fibra de vidro', 'Concreto', 'Fibrocimento', 'Metal/inox', 'Outro'];
+function catalogoNc() {
+  return String((estado.apoio.textos && estado.apoio.textos.caixa_nao_conformidades) || '').split('\n').map(l => l.trim()).filter(l => l.includes('→'))
+    .map(l => { const i = l.indexOf('→'); return { titulo: l.slice(0, i).trim(), acao: l.slice(i + 1).trim() }; });
+}
+function produtoAgua(id) {
+  const p = estado.apoio.produtos.find(x => x.id === id) || {};
+  return { produto_id: id, produto_nome: p.nome || '', praga_alvo: '', prazo_assistencia_dias: '180', modo: 'diluido', dose_produto: '1', dose_unidade: 'L',
+    volume_calda: '1000', calda_unidade: 'L', diluente: 'água', concentracao_produto: p.concentracao || '', concentracao_uso: '1 L para 1.000 L de água',
+    concentracao_calculada: 'nao', observacoes: '', observacoes_diluicao: 'Uso de 1 L de água sanitária para cada 1.000 L de água retida no reservatório (cerca de 10 cm no fundo).',
+    quantidade_prevista: '', unidade_medida: 'ml' };
 }
 
 const lerJson = (t, padrao) => { if (Array.isArray(t)) return t; try { return JSON.parse(t || ''); } catch { return padrao; } };
@@ -148,14 +190,14 @@ async function telaAgenda() {
   moldura('agenda', `
     <h2 class="secao">Agenda (de ${fmtData(desde)} em diante)</h2>
     ${lista.length ? `<div class="tabela-os">${lista.map(o => {
-      const f = { ...o, pragas: lerJson(o.pragas, []) };
+      const f = { ...o, pragas: lerJson(o.pragas, []), reservatorios: lerJson(o.reservatorios, []), produtos: lerJson(o.produtos_previstos, []) };
       const p = o.status === 'visita_concluida' ? [] : pendencias(f, cli[o.cliente_id], local(o));
       return `<button type="button" class="linha-os" data-os="${esc(o.id)}">
         <span class="quando"><b>${fmtData(o.data_agendada)}</b> ${esc(o.hora_agendada || '')}</span>
-        <span class="quem"><b>${esc((cli[o.cliente_id] || {}).nome || '?')}</b><small>${esc(local(o).descricao || '')} · ${esc(o.tipos_servico || '')}</small></span>
+        <span class="quem"><b>${esc((cli[o.cliente_id] || {}).nome || '?')}</b><small>${esc(TIPO_CURTO[o.tipo_documento || 'faes_pragas'])} · ${esc(local(o).descricao || '')} · ${esc(o.tipos_servico || '')}</small></span>
         <span class="tec">${esc((tec[o.tecnico_id] || {}).nome || '—')}</span>
         <span>${esc(STATUS[o.status] || o.status)}</span>
-        <span class="${p.length ? 'falta' : 'ok-txt'}">${p.length ? 'FAES: falta ' + esc(p.join(', ')) : 'FAES pronta ✓'}</span>
+        <span class="${p.length ? 'falta' : 'ok-txt'}">${p.length ? 'Falta ' + esc(p.join(', ')) : 'Documento pronto ✓'}</span>
       </button>`;
     }).join('')}</div>` : '<div class="vazio">Nenhuma OS lançada.</div>'}`);
   $app.querySelectorAll('[data-os]').forEach(b => b.onclick = () => telaOs(b.dataset.os));
@@ -166,13 +208,18 @@ async function telaAgenda() {
 
 const CAMPOS_COPIAVEIS = ['tecnico_id', 'hora_agendada', 'tipos_servico', 'contato_nome', 'contato_telefone', 'tipo_avaliacao', 'data_avaliacao',
   'area_interna_descricao', 'area_interna_m2', 'area_externa_descricao', 'area_externa_m2', 'areas_vicinais',
-  'pragas', 'pragas_outros', 'outras_especies', 'parecer_modelo_id', 'parecer_texto', 'mapeamento_iscas', 'observacoes'];
+  'pragas', 'pragas_outros', 'outras_especies', 'parecer_modelo_id', 'parecer_texto', 'mapeamento_iscas', 'observacoes',
+  'tipo_documento', 'servico_reservatorio', 'reservatorios', 'nao_conformidades', 'nr33_supervisor', 'nr33_vigia',
+  'descricao_servico', 'area_total_m2', 'residuos_destino', 'autorizacao_prefeitura'];
+const CAMPOS_JSON = ['pragas', 'reservatorios', 'nao_conformidades'];
 const ROTULOS = {
   tecnico_id: 'Técnico', hora_agendada: 'Horário', tipos_servico: 'Serviço', contato_nome: 'Contato', contato_telefone: 'Telefone de contato',
   tipo_avaliacao: 'Tipo de avaliação', data_avaliacao: 'Data da avaliação', area_interna_descricao: 'Área interna', area_interna_m2: 'Área interna (m²)',
   area_externa_descricao: 'Área externa', area_externa_m2: 'Área externa (m²)', areas_vicinais: 'Entorno', pragas: 'Pragas-alvo',
   pragas_outros: 'Outros artrópodes', outras_especies: 'Outras espécies', parecer_modelo_id: 'Modelo de parecer', parecer_texto: 'Parecer',
-  mapeamento_iscas: 'Mapeamento de iscas', observacoes: 'Observações para o técnico'
+  mapeamento_iscas: 'Mapeamento de iscas', observacoes: 'Observações para o técnico', tipo_documento: 'Tipo de documento',
+  servico_reservatorio: 'Caixa d\'água ou cisterna', reservatorios: 'Reservatórios', nao_conformidades: 'Não conformidades', nr33_supervisor: 'Supervisor (NR-33)',
+  nr33_vigia: 'Vigia (NR-33)', descricao_servico: 'Descrição do serviço', area_total_m2: 'Área (m²)', residuos_destino: 'Destino dos resíduos', autorizacao_prefeitura: 'Autorização da prefeitura'
 };
 
 let form = null; // estado da tela de OS
@@ -193,7 +240,11 @@ async function telaOs(osId) {
     area_externa_descricao: o ? o.area_externa_descricao : '', area_externa_m2: o ? o.area_externa_m2 : '', areas_vicinais: o ? o.areas_vicinais : '',
     pragas: o ? lerJson(o.pragas, []) : [], pragas_outros: o ? o.pragas_outros : '', outras_especies: o ? o.outras_especies : '',
     parecer_modelo_id: o ? o.parecer_modelo_id : '', parecer_texto: o ? o.parecer_texto : '',
-    produtos: o ? lerJson(o.produtos_previstos, []).map(p => recalcular({ ...p })) : [],
+    produtos: o ? lerJson(o.produtos_previstos, []).map(p => (o.tipo_documento === 'faes_caixa' ? { ...p } : recalcular({ ...p }))) : [],
+    tipo_documento: o ? (o.tipo_documento || 'faes_pragas') : 'faes_pragas', servico_reservatorio: o ? o.servico_reservatorio : 'caixa',
+    reservatorios: o ? lerJson(o.reservatorios, []) : [], nao_conformidades: o ? lerJson(o.nao_conformidades, []) : [],
+    nr33_supervisor: o ? o.nr33_supervisor : '', nr33_vigia: o ? o.nr33_vigia : '', descricao_servico: o ? o.descricao_servico : '',
+    area_total_m2: o ? o.area_total_m2 : '', residuos_destino: o ? o.residuos_destino : '', autorizacao_prefeitura: o ? o.autorizacao_prefeitura : '',
     mapeamento_iscas: o ? o.mapeamento_iscas : '', observacoes: o ? o.observacoes : '', copiada_de_os_id: o ? o.copiada_de_os_id : '',
     ramo_atividade: '', ramo_atividade_outro: '',
     copiados: new Set(), copiadoDe: null
@@ -266,6 +317,7 @@ async function desenharOs() {
   const modelo = ap.modelos_parecer.find(m => m.id === form.parecer_modelo_id);
   const parecerAprovado = modelo && modelo.aprovado && String(modelo.texto).trim() === String(form.parecer_texto || '').trim();
   const tipos = String(form.tipos_servico || '').split(';').map(x => x.trim()).filter(Boolean);
+  const tipo = form.tipo_documento || 'faes_pragas';
   const pend = pendencias(form, cliente || {}, local || {});
   const n = form.copiados.size;
 
@@ -273,6 +325,11 @@ async function desenharOs() {
     <h2 class="secao">${form.id ? 'Editar OS' : 'Lançar OS'}</h2>
     ${n ? `<div class="aviso-copiado" role="status"><b>${n} campo(s) copiado(s) da OS de ${fmtData(form.copiadoDe)}</b> estão destacados em amarelo.
       Revise cada um: corrija o que mudou ou toque em “✓ Conferido”. Só dá para salvar depois de revisar todos.</div>` : ''}
+    <section class="bloco">
+      <h3>Tipo de documento</h3>
+      <div class="opcoes ${marca('tipo_documento')}" data-bloco="tipo_documento">${botaoConferir('tipo_documento')}
+        ${Object.entries(TIPOS_DOC).map(([k, v]) => `<label class="opcao"><input type="radio" name="tipodoc" data-f="tipo_documento" value="${k}" ${tipo === k ? 'checked' : ''}> ${esc(v)}</label>`).join('')}</div>
+    </section>
     <section class="bloco">
       <h3>Cliente e endereço</h3>
       <div class="grade-2">
@@ -282,7 +339,7 @@ async function desenharOs() {
           ${locais.map(l => `<option value="${esc(l.id)}" ${l.id === form.local_id ? 'selected' : ''}>${esc(l.descricao || l.endereco)}</option>`).join('')}</select></label>
       </div>
       ${local ? `<p class="suave">${esc([[local.endereco, local.numero].filter(Boolean).join(', '), local.bairro, [local.municipio, local.uf].filter(Boolean).join('/')].filter(Boolean).join(' — '))}</p>` : ''}
-      ${cliente && !RAMOS[cliente.ramo_atividade] ? `<label class="campo"><span>Ramo de atividade do cliente * <small>(fica gravado no cadastro do cliente)</small></span>
+      ${cliente && tipo !== 'comprovante_jardim' && !RAMOS[cliente.ramo_atividade] ? `<label class="campo"><span>Ramo de atividade do cliente * <small>(fica gravado no cadastro do cliente)</small></span>
         <select data-f="ramo_atividade"><option value="">Escolha…</option>${Object.entries(RAMOS).map(([k, v]) => `<option value="${k}" ${form.ramo_atividade === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
         ${form.ramo_atividade === 'outro' ? campo('ramo_atividade_outro', 'Qual?', { obrig: true }) : ''}` : (cliente ? `<p class="suave">Ramo de atividade: ${esc(RAMOS[cliente.ramo_atividade])}</p>` : '')}
       ${local && !form.id ? `<button type="button" class="btn btn-claro" id="btn-copiar">Copiar da última OS deste endereço</button>` : ''}
@@ -296,10 +353,10 @@ async function desenharOs() {
         ${campo('data_agendada', 'Data *', { tipo: 'date' })}
         ${campo('hora_agendada', 'Horário', { tipo: 'time' })}
       </div>
-      <div class="campo ${marca('tipos_servico')}" data-bloco="tipos_servico"><span>Serviço * ${botaoConferir('tipos_servico')}</span><div class="opcoes grade-opcoes">
-        ${ap.tipos_servico.map(t => `<label class="opcao"><input type="checkbox" data-tipo="${esc(t.nome)}" ${tipos.includes(t.nome) ? 'checked' : ''}> ${esc(t.nome)}</label>`).join('')}</div></div>
+      ${tipo === 'faes_pragas' ? `<div class="campo ${marca('tipos_servico')}" data-bloco="tipos_servico"><span>Serviço * ${botaoConferir('tipos_servico')}</span><div class="opcoes grade-opcoes">
+        ${ap.tipos_servico.filter(t => !/caixa|cisterna/i.test(t.nome)).map(t => `<label class="opcao"><input type="checkbox" data-tipo="${esc(t.nome)}" ${tipos.includes(t.nome) ? 'checked' : ''}> ${esc(t.nome)}</label>`).join('')}</div></div>` : ''}
     </section>
-    <section class="bloco">
+    ${tipo !== 'comprovante_jardim' ? `<section class="bloco">
       <h3>FAES — 2. Tipo de avaliação</h3>
       <div class="grade-2">
         <div class="campo ${marca('tipo_avaliacao')}" data-bloco="tipo_avaliacao"><span>Tipo * ${botaoConferir('tipo_avaliacao')}</span><div class="opcoes duas">
@@ -308,8 +365,9 @@ async function desenharOs() {
       </div>
       <p class="suave">Responsável pela avaliação prévia: <b>${esc(ap.avaliador.nome)}</b> — Função: <b>${esc(ap.avaliador.funcao)}</b>
         ${ap.avaliador.assinatura_hash ? '(assinatura cadastrada ✓)' : '<span class="falta">(assinatura ainda não cadastrada: Configurações)</span>'}</p>
-    </section>
-    <section class="bloco">
+    </section>` : ''}
+    ${tipo === 'faes_caixa' ? htmlCaixaPainel() : ''}${tipo === 'comprovante_jardim' ? htmlJardimPainel() : ''}
+    ${tipo === 'faes_pragas' ? `<section class="bloco">
       <h3>FAES — 3. Caracterização do local (locais a tratar)</h3>
       ${campo('area_interna_descricao', 'Descrição da área interna', { longo: true })}${chips('area_interna_descricao', 'area_interna_descricao')}
       ${campo('area_interna_m2', 'Área interna (m²)', { modo: 'decimal' })}
@@ -323,16 +381,17 @@ async function desenharOs() {
         ${Object.entries(grupos).map(([g, t]) => `<p class="suave"><b>${t}</b></p><div class="opcoes grade-opcoes">${pragasFaes.filter(p => p.grupo === g).map(p =>
           `<label class="opcao"><input type="checkbox" data-praga="${esc(p.nome)}" ${form.pragas.includes(p.nome) ? 'checked' : ''}> ${esc(p.nome)}</label>`).join('')}</div>`).join('')}</div>
       <div class="grade-2">${campo('pragas_outros', 'Outros artrópodes')}${campo('outras_especies', 'Outras espécies de interesse à saúde')}</div>
-    </section>
-    <section class="bloco">
+    </section>` : ''}
+    ${tipo !== 'comprovante_jardim' ? `<section class="bloco">
       <h3>FAES — 5. Parecer do Responsável Técnico</h3>
       <label class="campo ${marca('parecer_modelo_id')}" data-bloco="parecer_modelo_id"><span>Modelo de parecer ${botaoConferir('parecer_modelo_id')}</span><select data-f="parecer_modelo_id"><option value="">Sem modelo (escrever)</option>
         ${ap.modelos_parecer.map(m => `<option value="${esc(m.id)}" ${m.id === form.parecer_modelo_id ? 'selected' : ''}>${esc(m.titulo)}${m.aprovado ? ' ✓ aprovado pelo RT' : ''}</option>`).join('')}</select></label>
       ${campo('parecer_texto', 'Parecer *', { longo: true })}${chips('parecer_rt', 'parecer_texto')}
       <p class="${parecerAprovado ? 'assinado ok' : 'aviso-laranja'}">${parecerAprovado ? '✓ Modelo aprovado pelo RT, sem alteração: a FAES sai aprovada.'
         : 'Parecer sem modelo aprovado (ou alterado): a FAES ficará aguardando a aprovação do RT.'}</p>
-    </section>
-    <section class="bloco">
+    </section>` : ''}
+    ${tipo === 'faes_caixa' ? htmlAguaSanitaria() : ''}
+    ${tipo === 'faes_pragas' ? `<section class="bloco">
       <h3>FAES — 6. Produtos previstos (quantidade, diluição, concentração e observações)</h3>
       <p class="suave">O técnico confirma ou corrige a quantidade utilizada no local. A quantidade confirmada vai para a FAES e para o estoque.</p>
       ${form.produtos.map(htmlProdutoPrevisto).join('')}
@@ -346,11 +405,11 @@ async function desenharOs() {
           : '<p class="aviso-laranja">Este endereço ainda não tem croqui. Envie a imagem (foto ou desenho escaneado).</p>'}
         <label class="btn btn-claro arquivo">${local.croqui_hash ? 'Trocar croqui' : 'Enviar croqui'}<input type="file" accept="image/jpeg,image/png" id="arq-croqui" hidden></label>
       </div>` : '<p class="suave">Escolha o endereço para enviar o croqui.</p>') : ''}
-    </section>
+    </section>` : ''}
     <section class="bloco">
       ${campo('observacoes', 'Observações para o técnico', { longo: true })}
     </section>
-    ${pend.length ? `<p class="aviso-laranja">Para o técnico gerar a FAES ainda falta: ${esc(pend.join(', '))}.</p>` : '<p class="assinado ok">✓ Tudo pronto para o técnico gerar a FAES.</p>'}
+    ${pend.length ? `<p class="aviso-laranja">Para o técnico gerar o documento ainda falta: ${esc(pend.join(', '))}.</p>` : '<p class="assinado ok">✓ Tudo pronto para o técnico gerar o documento.</p>'}
     <div class="navegacao">
       <button type="button" class="btn btn-claro" id="btn-cancelar">Cancelar</button>
       <button type="button" class="btn btn-verde" id="btn-salvar">${form.id ? 'Salvar alterações' : 'Salvar OS'}</button>
@@ -409,7 +468,8 @@ function ligarEventosOs(cliente, local) {
     const t = ap.tipos_servico.find(x => String(form.tipos_servico).includes(x.nome) && x.garantia_dias);
     return t ? t.garantia_dias : '';
   };
-  $app.querySelector('#btn-add-prod').onclick = () => {
+  const btnAddProd = $app.querySelector('#btn-add-prod'); // só existe na FAES de pragas
+  if (btnAddProd) btnAddProd.onclick = () => {
     form.produtos.push(recalcular({ produto_id: '', modo: 'diluido', dose_unidade: 'ml', calda_unidade: 'L', diluente: 'água', prazo_assistencia_dias: garantia() }));
     redesenhar();
   };
@@ -453,6 +513,30 @@ function ligarEventosOs(cliente, local) {
     catch (e) { alert(e.message); }
   };
 
+  // Caixa d'água / cisterna e jardinagem
+  $app.querySelectorAll('[data-rp]').forEach(el => {
+    const sel = el.tagName === 'SELECT';
+    el.addEventListener(sel ? 'change' : 'input', () => {
+      form.reservatorios[Number(el.dataset.rp)][el.dataset.k] = el.inputMode === 'decimal' ? el.value.replace(',', '.') : el.value;
+      tirarDestaque('reservatorios');
+    });
+  });
+  const addRes = $app.querySelector('#btn-add-res');
+  if (addRes) addRes.onclick = () => { form.reservatorios.push({ identificacao: '', material: 'Polietileno', capacidade_l: '', quantidade: '1' }); tirarDestaque('reservatorios'); redesenhar(); };
+  $app.querySelectorAll('[data-rp-del]').forEach(b => b.onclick = () => { form.reservatorios.splice(Number(b.dataset.rpDel), 1); tirarDestaque('reservatorios'); redesenhar(); });
+  $app.querySelectorAll('[data-ncp]').forEach(el => el.onchange = () => {
+    const c = catalogoNc()[Number(el.dataset.ncp)];
+    if (el.checked) form.nao_conformidades.push({ titulo: c.titulo, acao: c.acao });
+    else form.nao_conformidades = form.nao_conformidades.filter(n => n.titulo !== c.titulo);
+    tirarDestaque('nao_conformidades');
+  });
+  const agua = $app.querySelector('[data-agua]');
+  if (agua) agua.onchange = () => { form.produtos = agua.value ? [produtoAgua(agua.value)] : []; tirarDestaque('produto:0'); redesenhar(); };
+  $app.querySelectorAll('[data-jardim]').forEach(el => el.onchange = () => {
+    form.tipos_servico = [...$app.querySelectorAll('[data-jardim]:checked')].map(x => x.dataset.jardim).join('; ');
+    tirarDestaque('tipos_servico');
+  });
+
   // Copiar da última OS deste endereço
   const copiar = $app.querySelector('#btn-copiar');
   if (copiar) copiar.onclick = async () => {
@@ -463,11 +547,11 @@ function ligarEventosOs(cliente, local) {
       if (!anterior) { alert('Não há OS anterior neste endereço.'); return; }
       form.copiados = new Set();
       for (const k of CAMPOS_COPIAVEIS) {
-        const v = k === 'pragas' ? lerJson(anterior.pragas, []) : anterior[k];
+        const v = CAMPOS_JSON.includes(k) ? lerJson(anterior[k], []) : anterior[k];
         if (v === '' || v == null || (Array.isArray(v) && !v.length)) continue;
         form[k] = v; form.copiados.add(k);
       }
-      form.produtos = lerJson(anterior.produtos_previstos, []).map(p => recalcular({ ...p }));
+      form.produtos = lerJson(anterior.produtos_previstos, []).map(p => (anterior.tipo_documento === 'faes_caixa' ? { ...p } : recalcular({ ...p })));
       form.produtos.forEach((_, i) => form.copiados.add('produto:' + i));
       form.copiada_de_os_id = anterior.id; form.copiadoDe = anterior.data_agendada;
       redesenhar();
@@ -485,13 +569,21 @@ async function salvarOs(cliente, local) {
     $app.querySelector('.copiado')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     return;
   }
+  const tipo = form.tipo_documento || 'faes_pragas';
+  if (tipo === 'faes_caixa') {
+    const t = estado.apoio.tipos_servico.find(x => (form.servico_reservatorio === 'cisterna' ? /cisterna/i : /caixa/i).test(x.nome));
+    form.tipos_servico = t ? t.nome : (form.servico_reservatorio === 'cisterna' ? 'Limpeza e higienização de cisterna' : 'Limpeza e higienização de caixa d\'água');
+  }
   const faltam = [];
   if (!cliente) faltam.push('cliente');
   if (!local) faltam.push('endereço');
   if (!form.tecnico_id) faltam.push('técnico');
   if (!form.data_agendada) faltam.push('data');
   if (!form.tipos_servico) faltam.push('serviço');
-  form.produtos.forEach((p, i) => {
+  if (tipo === 'faes_caixa') form.reservatorios.forEach((r, i) => {
+    if (!(Number(r.capacidade_l) > 0) || !(parseInt(r.quantidade, 10) >= 1)) faltam.push(`reservatório ${i + 1}: quantidade e capacidade`);
+  });
+  if (tipo === 'faes_pragas') form.produtos.forEach((p, i) => {
     if (!p.produto_id) faltam.push(`produto ${i + 1}: escolha o produto`);
     if (p.modo !== 'pronto_uso' && (!(Number(p.dose_produto) > 0) || !(Number(p.volume_calda) > 0))) faltam.push(`produto ${i + 1}: diluição`);
     if (!String(p.concentracao_uso || '').trim()) faltam.push(`produto ${i + 1}: concentração de uso`);
@@ -504,7 +596,7 @@ async function salvarOs(cliente, local) {
 
   const b = $app.querySelector('#btn-salvar'); b.disabled = true; b.textContent = 'Salvando…';
   try {
-    if (cliente && !RAMOS[cliente.ramo_atividade]) {
+    if (cliente && tipo !== 'comprovante_jardim' && !RAMOS[cliente.ramo_atividade]) {
       await api('clientes.atualizar', { id: cliente.id, ramo_atividade: form.ramo_atividade, ramo_atividade_outro: form.ramo_atividade_outro });
       cliente.ramo_atividade = form.ramo_atividade; cliente.ramo_atividade_outro = form.ramo_atividade_outro;
     }
@@ -521,8 +613,13 @@ async function salvarOs(cliente, local) {
         dose_produto: p.dose_produto, dose_unidade: p.dose_unidade, volume_calda: p.volume_calda, calda_unidade: p.calda_unidade, diluente: p.diluente,
         concentracao_produto: p.concentracao_produto, concentracao_uso: p.concentracao_uso, concentracao_calculada: p.concentracao_calculada,
         observacoes: p.observacoes, observacoes_diluicao: p.observacoes_diluicao, quantidade_prevista: p.quantidade_prevista, unidade_medida: p.unidade_medida
-      })),
-      mapeamento_iscas: form.mapeamento_iscas, copiada_de_os_id: form.copiada_de_os_id
+      })).filter(() => tipo !== 'comprovante_jardim'),
+      mapeamento_iscas: tipo === 'faes_pragas' ? form.mapeamento_iscas : 'nao', copiada_de_os_id: form.copiada_de_os_id,
+      tipo_documento: tipo, servico_reservatorio: tipo === 'faes_caixa' ? form.servico_reservatorio : '',
+      reservatorios: tipo === 'faes_caixa' ? form.reservatorios : [], nao_conformidades: tipo === 'faes_caixa' ? form.nao_conformidades : [],
+      nr33_supervisor: form.nr33_supervisor, nr33_vigia: form.nr33_vigia,
+      descricao_servico: form.descricao_servico, area_total_m2: form.area_total_m2, residuos_destino: tipo === 'comprovante_jardim' ? form.residuos_destino : '',
+      autorizacao_prefeitura: form.autorizacao_prefeitura
     };
     if (form.id) await api('ordens_servico.atualizar', { id: form.id, ...dados });
     else await api('ordens_servico.criar', { ...dados, origem: 'painel' });
@@ -536,6 +633,7 @@ async function salvarOs(cliente, local) {
 // Configurações: responsável pela avaliação prévia
 
 async function telaConfig() {
+  if (estado.sessao.usuario.perfil === 'rt') return telaConfigRt();
   moldura('config', '<p class="carregando">Carregando…</p>');
   try { if (!estado.apoio) await carregarBase(); } catch (e) { moldura('config', `<div class="erro">${esc(e.message)}</div>`); return; }
   const av = estado.apoio.avaliador;
@@ -562,8 +660,10 @@ async function telaConfig() {
         <button type="button" class="btn btn-verde" id="av-salvar">Salvar</button>
         <p class="suave">Uma FAES já assinada continua com a assinatura da época. A nova vale para as próximas.</p>
       </section>
-      <div id="sec-empresa"></div>`);
+      <div id="sec-empresa"></div>
+      <div id="sec-raizes"></div>`);
     desenharEmpresa();
+    desenharRaizes();
     if (nova) $app.querySelector('#av-img-nova').src = URL.createObjectURL(nova.blob);
     const previa = () => { $app.querySelector('#av-previa').textContent = `${$app.querySelector('#av-nome').value.trim()} — Função: ${$app.querySelector('#av-funcao').value.trim()}`; };
     $app.querySelector('#av-nome').oninput = previa;
@@ -731,4 +831,166 @@ function desenharEmpresa() {
     } catch (err) { alert(err.message); }
     e.target.disabled = false;
   };
+}
+
+// ---------------------------------------------------------------------------
+// Lançar OS — FAES de caixa d'água/cisterna e comprovante de jardinagem (Raízes Naturais)
+
+function htmlCaixaPainel() {
+  const cisterna = form.servico_reservatorio === 'cisterna';
+  const cat = catalogoNc();
+  return `<section class="bloco">
+      <h3>Reservatórios</h3>
+      <div class="campo ${marca('servico_reservatorio')}" data-bloco="servico_reservatorio"><span>Serviço * ${botaoConferir('servico_reservatorio')}</span><div class="opcoes duas">
+        <label class="opcao"><input type="radio" name="reserv" data-f="servico_reservatorio" value="caixa" ${!cisterna ? 'checked' : ''}> Caixa d'água</label>
+        <label class="opcao"><input type="radio" name="reserv" data-f="servico_reservatorio" value="cisterna" ${cisterna ? 'checked' : ''}> Cisterna</label></div></div>
+      <div class="${marca('reservatorios')}" data-bloco="reservatorios">${botaoConferir('reservatorios')}
+      ${form.reservatorios.map((r, i) => `<div class="grade-reserv">
+        <label class="campo"><span>Identificação</span><input data-rp="${i}" data-k="identificacao" value="${esc(r.identificacao)}" placeholder="ex.: Caixa 1 — cobertura bloco A"></label>
+        <label class="campo"><span>Material *</span><select data-rp="${i}" data-k="material">${MATERIAIS.map(m => `<option ${r.material === m ? 'selected' : ''}>${m}</option>`).join('')}</select></label>
+        <label class="campo"><span>Capacidade (L) *</span><input inputmode="decimal" data-rp="${i}" data-k="capacidade_l" value="${esc(fmtNum(r.capacidade_l))}"></label>
+        <label class="campo"><span>Qtde *</span><input inputmode="numeric" data-rp="${i}" data-k="quantidade" value="${esc(r.quantidade)}"></label>
+        <button type="button" class="btn btn-pequeno btn-claro" data-rp-del="${i}">Remover</button>
+      </div>`).join('') || '<p class="aviso-laranja">Inclua pelo menos um reservatório.</p>'}</div>
+      <button type="button" class="btn btn-claro" id="btn-add-res">+ Reservatório</button>
+      ${cisterna ? `<h3>NR-33 — espaço confinado</h3><p class="suave">O nº da permissão de entrada (PET) é informado pelo técnico no local. A medição da atmosfera fica na PET em papel.</p>
+        <div class="grade-2">${campo('nr33_supervisor', 'Supervisor de entrada *')}${campo('nr33_vigia', 'Vigia *')}</div>` : ''}
+    </section>
+    <section class="bloco">
+      <h3>Não conformidades já conhecidas (opcional)</h3>
+      <p class="suave">Marque se já sabe de alguma. O técnico confirma, marca outras e ajusta o texto no local.</p>
+      <div class="opcoes ${marca('nao_conformidades')}" data-bloco="nao_conformidades">${botaoConferir('nao_conformidades')}
+        ${cat.map((c, i) => `<label class="opcao"><input type="checkbox" data-ncp="${i}" ${form.nao_conformidades.some(n => n.titulo === c.titulo) ? 'checked' : ''}> ${esc(c.titulo)}</label>`).join('')}</div>
+    </section>`;
+}
+
+function htmlAguaSanitaria() {
+  const it = form.produtos[0];
+  return `<section class="bloco ${marca('produto:0')}" data-bloco="produto:0">
+      <h3>FAES — 6. Produto ${botaoConferir('produto:0')}</h3>
+      <label class="campo"><span>Água sanitária / hipoclorito de sódio *</span><select data-agua><option value="">Escolha no cadastro de produtos…</option>
+        ${estado.apoio.produtos.map(p => `<option value="${esc(p.id)}" ${it && it.produto_id === p.id ? 'selected' : ''}>${esc(p.nome)}</option>`).join('')}</select></label>
+      <p class="suave">Concentração de uso: <b>1 L para 1.000 L de água</b> (sobre a água retida no fundo, cerca de 10 cm). Prazo de assistência: 180 dias.
+        A <b>quantidade utilizada</b> é informada pelo técnico no celular e vai para a FAES e para o estoque.</p>
+    </section>`;
+}
+
+function htmlJardimPainel() {
+  const ap = estado.apoio;
+  const marcados = String(form.tipos_servico || '').split(';').map(x => x.trim()).filter(Boolean);
+  return `<section class="bloco">
+      <h3>Comprovante de jardinagem — Raízes Naturais</h3>
+      <div class="campo ${marca('tipos_servico')}" data-bloco="tipos_servico"><span>Serviço(s) * ${botaoConferir('tipos_servico')}</span><div class="opcoes grade-opcoes">
+        ${(ap.servicos_jardim || []).map(sv => `<label class="opcao"><input type="checkbox" data-jardim="${esc(sv)}" ${marcados.includes(sv) ? 'checked' : ''}> ${esc(sv)}</label>`).join('')}</div></div>
+      ${campo('descricao_servico', 'Descrição do serviço / local a tratar', { longo: true })}
+      ${campo('area_total_m2', 'Área aproximada (m²)', { modo: 'decimal' })}
+      <label class="campo ${marca('residuos_destino')}" data-bloco="residuos_destino"><span>Destino dos resíduos verdes * ${botaoConferir('residuos_destino')}</span>
+        <select data-f="residuos_destino"><option value="">Escolha…</option>${(ap.residuos_destinos || []).map(r => `<option ${form.residuos_destino === r ? 'selected' : ''}>${esc(r)}</option>`).join('')}</select></label>
+      ${campo('autorizacao_prefeitura', 'Autorização da prefeitura nº (corte ou supressão de árvores — só aparece no PDF se preenchido)')}
+    </section>`;
+}
+
+// ---------------------------------------------------------------------------
+// Configurações: Raízes Naturais (cabeçalho do comprovante de jardinagem)
+
+const CAMPOS_RAIZES = [
+  ['razao_social', 'Razão social', 'text'], ['nome_fantasia', 'Nome fantasia', 'text'], ['cnpj', 'CNPJ', 'text'], ['inscricao_municipal', 'Inscrição municipal', 'text'],
+  ['endereco', 'Endereço (rua/avenida)', 'text'], ['numero', 'Número', 'text'], ['complemento', 'Complemento', 'text'], ['bairro', 'Bairro', 'text'],
+  ['municipio', 'Município', 'text'], ['uf', 'UF', 'text'], ['cep', 'CEP', 'text'], ['telefone', 'Telefone', 'tel'], ['whatsapp', 'WhatsApp', 'tel'],
+  ['email', 'E-mail', 'email'], ['instagram', 'Instagram', 'text']
+];
+
+function desenharRaizes() {
+  const alvo = document.getElementById('sec-raizes');
+  if (!alvo) return;
+  const emp = (estado.apoio.emissores && estado.apoio.emissores.raizes) || {};
+  const T = estado.apoio.textos || {};
+  alvo.innerHTML = `
+    <section class="bloco">
+      <h3>Raízes Naturais — dados do comprovante de jardinagem</h3>
+      <div class="grade-2">${CAMPOS_RAIZES.map(([k, r, t]) => `<label class="campo"><span>${esc(r)}</span><input type="${t}" data-rz="${k}" value="${esc(emp[k] || '')}"></label>`).join('')}</div>
+      <button type="button" class="btn btn-verde" id="rz-salvar">Salvar dados da Raízes Naturais</button>
+      <h3>Logomarca da Raízes Naturais</h3>
+      <div class="assinatura-cadastrada">${emp.logo_data_url ? `<img alt="Logomarca Raízes Naturais" src="${emp.logo_data_url}">` : '<p class="suave">Sem logomarca: o comprovante sai sem imagem no cabeçalho.</p>'}</div>
+      <label class="btn btn-claro arquivo">${emp.logo_data_url ? 'Trocar logomarca' : 'Enviar logomarca'} (PNG ou JPG)<input type="file" accept="image/png,image/jpeg" id="rz-logo" hidden></label>
+      <h3>Declaração do cliente (comprovante)</h3>
+      <label class="campo"><textarea rows="3" id="rz-decl">${esc(T.jardim_declaracao_cliente || '')}</textarea></label>
+      <button type="button" class="btn btn-pequeno btn-claro" data-rz-texto="jardim_declaracao_cliente" data-de="rz-decl">Salvar declaração</button>
+      <h3>Mensagem enviada com o PDF do comprovante</h3>
+      <label class="campo"><textarea rows="3" id="rz-msg">${esc(T.jardim_mensagem_cliente || '')}</textarea></label>
+      <button type="button" class="btn btn-pequeno btn-claro" data-rz-texto="jardim_mensagem_cliente" data-de="rz-msg">Salvar mensagem</button>
+    </section>`;
+  alvo.querySelector('#rz-salvar').onclick = async e => {
+    const dados = { emissor: 'raizes' };
+    alvo.querySelectorAll('[data-rz]').forEach(el => { dados[el.dataset.rz] = el.value.trim(); });
+    e.target.disabled = true;
+    try { Object.assign(estado.apoio.emissores.raizes, await api('config.empresa_salvar', dados)); avisar('Dados da Raízes Naturais salvos.'); }
+    catch (err) { alert(err.message); }
+    e.target.disabled = false;
+  };
+  alvo.querySelector('#rz-logo').onchange = async e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) { alert('Imagem grande demais (máximo 2 MB).'); return; }
+    try {
+      avisar('Enviando a logomarca…', 15000);
+      const r = await api('config.logo_salvar', { emissor: 'raizes', base64: await blobParaBase64(file) });
+      estado.apoio.emissores.raizes.logo_data_url = r.logo_data_url;
+      avisar('Logomarca da Raízes Naturais salva.'); desenharRaizes();
+    } catch (err) { alert(err.message); }
+  };
+  alvo.querySelectorAll('[data-rz-texto]').forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try {
+      const r = await api('config.texto_salvar', { chave: b.dataset.rzTexto, texto: alvo.querySelector('#' + b.dataset.de).value });
+      estado.apoio.textos[b.dataset.rzTexto] = r.texto; avisar('Texto salvo.');
+    } catch (err) { alert(err.message); }
+    b.disabled = false;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Configurações do RT: só ele cadastra e autoriza a própria assinatura
+
+async function telaConfigRt() {
+  moldura('config', '<p class="carregando">Carregando…</p>');
+  let m;
+  try { m = await api('config.minha_assinatura'); } catch (e) { moldura('config', `<div class="erro">${esc(e.message)}</div>`); return; }
+  let nova = null;
+  const desenhar = () => {
+    moldura('config', `
+      <h2 class="secao">Minha assinatura — Responsável Técnico</h2>
+      <section class="bloco">
+        <p><b>${esc(m.nome)}</b>${m.registro_conselho ? ' — ' + esc(m.registro_conselho) : ''}</p>
+        <div class="assinatura-cadastrada">${nova ? '<img id="rt-img-nova" alt="Assinatura nova">'
+          : m.assinatura_png_base64 ? `<img alt="Assinatura autorizada" src="data:image/png;base64,${m.assinatura_png_base64}">` : '<p class="falta">Nenhuma assinatura autorizada ainda: as FAES saem com o seu nome e registro, sem assinatura.</p>'}</div>
+        <p class="suave">${m.autorizada_em && !nova ? 'Autorizada por você em ' + fmtData(m.autorizada_em) + '.' : ''}</p>
+        <div class="acoes linha">
+          <button type="button" class="btn btn-claro" id="rt-assinar">Assinar no quadro</button>
+          <label class="btn btn-claro arquivo">Enviar imagem (PNG)<input type="file" accept="image/png" id="rt-arquivo" hidden></label>
+        </div>
+        <label class="opcao"><input type="checkbox" id="rt-autorizo"> ${esc(m.texto_autorizacao)}</label>
+        <button type="button" class="btn btn-verde" id="rt-salvar">Salvar e autorizar</button>
+      </section>`);
+    if (nova) $app.querySelector('#rt-img-nova').src = URL.createObjectURL(nova.blob);
+    $app.querySelector('#rt-assinar').onclick = async () => {
+      const r = await pedirAssinatura({ titulo: 'Minha assinatura (Responsável Técnico)', pedirNome: false, nome: m.nome });
+      if (r) { nova = { blob: r.blob, hash: await sha256Bytes(r.blob) }; desenhar(); }
+    };
+    $app.querySelector('#rt-arquivo').onchange = async e => {
+      const file = e.target.files[0];
+      if (file) { nova = { blob: file, hash: await sha256Bytes(file) }; desenhar(); }
+    };
+    $app.querySelector('#rt-salvar').onclick = async e => {
+      if (!nova) { alert('Assine no quadro ou envie a imagem da assinatura.'); return; }
+      if (!$app.querySelector('#rt-autorizo').checked) { alert('Marque a autorização de uso da assinatura.'); return; }
+      e.target.disabled = true;
+      try {
+        await api('config.minha_assinatura_salvar', { base64: await blobParaBase64(nova.blob), hash: nova.hash, autorizo: true });
+        avisar('Assinatura autorizada. Ela passa a sair nas próximas FAES.');
+        telaConfigRt();
+      } catch (err) { alert(err.message); e.target.disabled = false; }
+    };
+  };
+  desenhar();
 }
