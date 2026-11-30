@@ -112,12 +112,13 @@ export function gerarPdfFaes({ jsPDF, c, hash, apoio, assinaturas = {}, imagens 
   espaco();
   const enderecoEmp = [[emp.endereco, emp.numero].filter(Boolean).join(', '), emp.complemento, emp.bairro, [emp.municipio, emp.uf].filter(Boolean).join('/'), emp.cep ? 'CEP ' + emp.cep : ''].filter(Boolean).join(' — ');
   const contatoEmp = [emp.telefone ? 'Tel. ' + emp.telefone : '', emp.whatsapp ? 'WhatsApp ' + emp.whatsapp : '', emp.email, emp.site].filter(Boolean).join(' · ');
+  const registros = [emp.inscricao_municipal ? 'Inscrição Municipal: ' + emp.inscricao_municipal : '', emp.cadastro_estadual ? 'Cadastro Estadual: ' + emp.cadastro_estadual : '', emp.lmr ? 'LMR: ' + emp.lmr : ''].filter(Boolean).join(' · ');
   const licencas = [emp.licenca_sanitaria ? 'Licença Sanitária: ' + emp.licenca_sanitaria + (emp.licenca_sanitaria_validade ? ' (val. ' + fmtData(emp.licenca_sanitaria_validade) + ')' : '') : '',
     emp.licenca_ambiental ? 'Licença Ambiental: ' + emp.licenca_ambiental + (emp.licenca_ambiental_validade ? ' (val. ' + fmtData(emp.licenca_ambiental_validade) + ')' : '') : ''].filter(Boolean).join(' · ');
   linha([
     { w: 0.28, img: imagens.logo || null, imgH: 20, semImagem: '' },
     { w: 0.72, rotulo: [emp.razao_social, emp.nome_fantasia].filter(Boolean).join(' / '), tamRotulo: 10,
-      texto: ['CNPJ ' + (emp.cnpj || ''), enderecoEmp, contatoEmp, licencas].filter(x => x && x !== 'CNPJ ').join('\n'), tam: 8.5 }
+      texto: ['CNPJ ' + (emp.cnpj || ''), registros, enderecoEmp, contatoEmp, licencas].filter(x => x && x !== 'CNPJ ').join('\n'), tam: 8.5 }
   ], { minH: 24 });
   espaco();
 

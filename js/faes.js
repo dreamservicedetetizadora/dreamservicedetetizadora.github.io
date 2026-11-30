@@ -40,7 +40,13 @@ export async function numerosRestantes(usuarioId) {
 }
 
 /** Com internet: se sobrarem menos de 10 números, reserva mais um bloco. */
-export async function garantirNumeros(chamarApi, sessao) {
+export async function garantirNumeros(chamarApi, sessao, minimo = 0) {
+  if (minimo > 0) { // virada da numeração: blocos antigos deixam de valer
+    const k = chaveNumeracao(sessao.usuario.id);
+    const atual = await db.kvLer(k) || { faixas: [] };
+    const validas = atual.faixas.filter(f => f.inicio >= minimo);
+    if (validas.length !== atual.faixas.length) await db.kvGravar(k, { ...atual, faixas: validas });
+  }
   if ((await numerosRestantes(sessao.usuario.id)) >= 10) return;
   const r = await chamarApi('faes.reservar_numeros', { dispositivo_id: await dispositivoId() }, sessao.token);
   if (!r.ok) throw Object.assign(new Error(r.erro.mensagem), { codigo: r.erro.codigo });
@@ -524,7 +530,8 @@ async function telaAssinaturas(app, f, apoio) {
       const numero = await usarNumero(app.estado.sessao.usuario.id);
       if (!numero) { alert('Sem números de FAES reservados neste celular. Conecte-se à internet uma vez e toque em Atualizar.'); return; }
       const digitos = Number((apoio.textos && apoio.textos.digitos) || 4);
-      f.numero = String(numero); f.numero_formatado = String(numero).padStart(digitos, '0');
+      // formato NNNN-AA (ano da execução), ex.: 0451-26
+      f.numero = String(numero); f.numero_formatado = String(numero).padStart(digitos, '0') + '-' + String(d.data_execucao || hoje()).slice(2, 4);
       await salvar(f);
     }
     const r = await pedirAssinatura({ titulo: `Assinatura do controlador de pragas — FAES nº ${f.numero_formatado}`, nome: d.controlador.nome });

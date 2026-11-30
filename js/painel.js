@@ -618,6 +618,7 @@ const CAMPOS_EMP = [
   ['telefone', 'Telefone', 'tel'], ['whatsapp', 'WhatsApp', 'tel'], ['email', 'E-mail', 'email'], ['site', 'Site', 'text'],
   ['licenca_sanitaria', 'Licença Sanitária (nº)', 'text'], ['licenca_sanitaria_validade', 'Validade da Licença Sanitária', 'date'],
   ['licenca_ambiental', 'Licença Ambiental (nº)', 'text'], ['licenca_ambiental_validade', 'Validade da Licença Ambiental', 'date'],
+  ['inscricao_municipal', 'Inscrição municipal', 'text'], ['cadastro_estadual', 'Cadastro estadual', 'text'], ['lmr', 'LMR (nº)', 'text'],
   ['telefone_ceatox', 'Telefone do Centro de Informação Toxicológica (sai no rodapé da FAES)', 'tel']
 ];
 

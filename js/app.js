@@ -5,7 +5,7 @@ import { chamarApi, ErroRede } from './api.js';
 import * as db from './db.js';
 import { telaFaes, iniciarFaes, faesDaOs, garantirNumeros, numerosRestantes, bloqueiosDaOs, descartarRascunhoAntigo } from './faes.js';
 
-const VERSAO_APP = '0.5.1';
+const VERSAO_APP = '0.5.2';
 const RECARREGAR_APOIO_MS = 6 * 60 * 60 * 1000; // produtos/frases/modelos: a cada 6 horas (ou no Atualizar)
 const FUSO = 'America/Sao_Paulo';
 const INTERVALO_SINC_MS = 60 * 1000;
@@ -213,7 +213,7 @@ async function baixarApoioEReservarNumeros(forcar) {
         await db.kvGravar('apoio', estado.apoio);
       } else if (r.erro.codigo === 'NAO_AUTENTICADO') return sessaoExpirou();
     }
-    await garantirNumeros(chamarApi, estado.sessao);
+    await garantirNumeros(chamarApi, estado.sessao, Number((estado.apoio && estado.apoio.textos && estado.apoio.textos.numero_minimo) || 0));
     estado.numerosRestantes = await numerosRestantes(estado.sessao.usuario.id);
   } catch (e) {
     if (!(e instanceof ErroRede)) console.warn('Dados da FAES / números:', e.message);
