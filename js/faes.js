@@ -10,6 +10,7 @@ import * as db from './db.js';
 import { canonico, sha256Texto, sha256Bytes, hashDoPapel } from './hash.js';
 import { comprimirFoto, escolherFoto, pedirAssinatura } from './midia.js';
 import { recalcular, UNIDADES_DOSE, UNIDADES_CALDA } from './calculo.js';
+import { gerarPdfFaes, nomeArquivoPdf, mensagemCliente } from './pdf.js';
 
 const FUSO = 'America/Sao_Paulo';
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -591,6 +592,7 @@ async function finalizar(app, f, apoio) {
     await app.enfileirar('faes.enviar_arquivo', { faes_id: f.id, tipo: 'assinatura', ref: p }, `Assinatura (${p}) da FAES nº ${f.numero_formatado}`, f.assinaturas[p].arquivo_id);
   }
   await app.registrarSaidaAutomatica(f.os_id, loc);
+  try { await gerarPdf(app, f, apoio); } catch (e) { console.warn('PDF:', e); app.avisar('FAES travada, mas o PDF não foi gerado: ' + e.message, 8000); }
   app.avisar(`FAES nº ${f.numero_formatado} gerada e travada. Saída registrada.`);
   await telaFaes(app, f.id);
   app.sincronizar();
@@ -665,7 +667,130 @@ async function telaFaesTravada(app, f, apoio) {
       ${assin.map(([t, a]) => `<div class="rev-linha"><span>${t}</span>
         <strong>${esc(a.nome)}${a.assinado_em ? ' — ' + esc(fmtDataHora(a.assinado_em)) : ''}${a.latitude ? ' — local registrado' : ''}</strong></div>`).join('')}
       <p class="hash">Código de integridade (SHA-256): ${esc(f.hash_final)}</p>
-      <p class="suave">O PDF para o cliente chega na próxima etapa do sistema (Prompt 4).</p>
     </section>`;
+  app.$app.querySelector('.sinc').insertAdjacentHTML('afterend', blocoPdf(f));
   document.getElementById('btn-voltar').onclick = () => app.voltar(f.os_id);
+  app.$app.querySelectorAll('[data-gerar-pdf]').forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = 'Gerando o PDF…';
+    try { await gerarPdf(app, f, apoio); app.avisar('PDF gerado.'); app.sincronizar(); } catch (e) { alert('Não foi possível gerar o PDF: ' + e.message); }
+    telaFaes(app, f.id);
+  });
+  app.$app.querySelectorAll('[data-compartilhar]').forEach(b => b.onclick = () => compartilharPdf(app, f, apoio, b.dataset.compartilhar));
+  const abrir = app.$app.querySelector('[data-abrir-pdf]');
+  if (abrir) abrir.onclick = async () => {
+    const reg = await db.arquivoObter(f.pdf.id);
+    if (reg) window.open(URL.createObjectURL(reg.blob), '_blank');
+  };
+}
+
+// ---------------------------------------------------------------------------
+// PDF (Prompt 4): gerado no celular logo depois da trava; vai para o escritório pela fila e pode ser enviado ao cliente.
+
+let jsPdfCarregando = null;
+function carregarJsPdf() {
+  if (window.jspdf) return Promise.resolve(window.jspdf.jsPDF);
+  if (!jsPdfCarregando) {
+    jsPdfCarregando = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'vendor/jspdf.umd.min.js'; // guardado no celular pelo service worker: funciona sem internet
+      s.onload = () => resolve(window.jspdf.jsPDF);
+      s.onerror = () => { jsPdfCarregando = null; reject(new Error('Não foi possível carregar o gerador de PDF.')); };
+      document.head.appendChild(s);
+    });
+  }
+  return jsPdfCarregando;
+}
+
+function blobParaDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const l = new FileReader();
+    l.onload = () => resolve(String(l.result));
+    l.onerror = () => reject(l.error);
+    l.readAsDataURL(blob);
+  });
+}
+async function dataUrlDoArquivo(id) {
+  const a = id && await db.arquivoObter(id);
+  return a ? blobParaDataUrl(a.blob) : null;
+}
+const comoDataUrl = (b64, tipo = 'image/png') => (b64 ? (String(b64).startsWith('data:') ? b64 : `data:${tipo};base64,${b64}`) : null);
+
+/** Gera o PDF da FAES travada, guarda no celular e põe na fila de envio ao escritório. */
+export async function gerarPdf(app, f, apoio) {
+  const jsPDF = await carregarJsPdf();
+  const c = f.conteudo_final;
+  let logo = apoio.empresa && apoio.empresa.logo_data_url;
+  if (!logo) { try { logo = await blobParaDataUrl(await (await fetch('icones/icone-192.png')).blob()); } catch { logo = null; } }
+  const croqui = c.mapeamento_iscas !== 'sim' || !c.mapeamento_arquivo ? null
+    : c.mapeamento_arquivo.origem === 'local' ? await dataUrlDoArquivo(c.mapeamento_arquivo.id)
+      : await dataUrlDoArquivo('croqui:' + c.mapeamento_arquivo.hash);
+  const fotos = {};
+  for (const x of f.fotos) fotos[x.id] = await dataUrlDoArquivo(x.arquivo_id);
+  const rtAprovou = c.parecer && c.parecer.alterado === 'nao';
+  const imagens = {
+    logo, croqui, fotos,
+    avaliador: comoDataUrl(apoio.avaliador && apoio.avaliador.assinatura_hash === c.avaliador.assinatura_hash ? apoio.avaliador.assinatura_png_base64 : null),
+    rt: rtAprovou ? comoDataUrl(apoio.rt && apoio.rt.assinatura_png_base64) : null,
+    controlador: await dataUrlDoArquivo(f.assinaturas.controlador && f.assinaturas.controlador.arquivo_id),
+    cliente: await dataUrlDoArquivo(f.assinaturas.cliente && f.assinaturas.cliente.arquivo_id)
+  };
+  const buf = gerarPdfFaes({ jsPDF, c, hash: f.hash_final, apoio, assinaturas: f.assinaturas, imagens });
+  const blob = new Blob([buf], { type: 'application/pdf' });
+  const id = 'pdf:' + f.id;
+  const hash = await sha256Bytes(blob);
+  await db.arquivoGravar({ id, faes_id: f.id, blob, hash, tipo: 'pdf' });
+  f.pdf = { id, hash, nome: nomeArquivoPdf(c), gerado_em: new Date().toISOString(), croqui_incluido: !!croqui || c.mapeamento_iscas !== 'sim' };
+  await salvar(f);
+  // Se o PDF foi gerado de novo antes de ir para o escritório, o item da fila é atualizado com o hash novo
+  const naFila = app.estado.fila.find(i => i.acao === 'faes.enviar_pdf' && i.dados.faes_id === f.id);
+  if (naFila) await app.atualizarItemFila({ ...naFila, dados: { ...naFila.dados, hash, nome: f.pdf.nome }, situacao: 'pendente', erro: '' });
+  else if (!f.pdf_enviado) await app.enfileirar('faes.enviar_pdf', { faes_id: f.id, nome: f.pdf.nome, hash }, `PDF da FAES nº ${f.numero_formatado}`, id);
+  return f;
+}
+
+function soDigitos(t) { return String(t || '').replace(/\D/g, ''); }
+
+/** WhatsApp, e-mail ou outro app: usa a janela de compartilhar do celular (com o PDF anexado). */
+async function compartilharPdf(app, f, apoio, canal) {
+  const reg = await db.arquivoObter(f.pdf.id);
+  if (!reg) { alert('PDF não encontrado no celular. Toque em "Gerar PDF de novo".'); return; }
+  const c = f.conteudo_final;
+  const arquivo = new File([reg.blob], f.pdf.nome, { type: 'application/pdf' });
+  const texto = mensagemCliente(apoio.textos && apoio.textos.mensagem_cliente, c);
+  const titulo = `FAES nº ${f.numero_formatado} — Dream Service`;
+  if (navigator.canShare && navigator.canShare({ files: [arquivo] })) {
+    try {
+      await navigator.share({ files: [arquivo], title: titulo, text: texto });
+      f.compartilhada_em = new Date().toISOString(); await salvar(f);
+      telaFaes(app, f.id);
+    } catch (e) { if (e.name !== 'AbortError') alert('Não foi possível compartilhar: ' + e.message); }
+    return;
+  }
+  // Aparelho sem compartilhamento de arquivo: baixa o PDF e abre o WhatsApp/e-mail com a mensagem (anexar o PDF baixado).
+  const url = URL.createObjectURL(reg.blob);
+  const a = document.createElement('a'); a.href = url; a.download = f.pdf.nome; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  if (canal === 'email') {
+    location.href = `mailto:?subject=${encodeURIComponent(titulo)}&body=${encodeURIComponent(texto + '\n\n(Anexe o PDF que foi baixado: ' + f.pdf.nome + ')')}`;
+  } else {
+    let tel = soDigitos(c.cliente.telefone);
+    if (tel.length === 10 || tel.length === 11) tel = '55' + tel;
+    window.open(`https://wa.me/${tel}?text=${encodeURIComponent(texto)}`, '_blank', 'noopener');
+    app.avisar('PDF baixado. No WhatsApp, anexe o arquivo ' + f.pdf.nome, 8000);
+  }
+}
+
+function blocoPdf(f) {
+  if (!f.pdf) return `<section class="bloco"><h3>PDF da FAES</h3>
+    <p class="aviso-laranja">O PDF ainda não foi gerado neste celular.</p>
+    <button type="button" class="btn btn-gigante" data-gerar-pdf>Gerar PDF</button></section>`;
+  return `<section class="bloco"><h3>PDF da FAES</h3>
+    <p class="suave">${esc(f.pdf.nome)} — gerado em ${esc(fmtDataHora(f.pdf.gerado_em))}${f.compartilhada_em ? ' · enviado ao cliente em ' + esc(fmtDataHora(f.compartilhada_em)) : ''}</p>
+    ${f.pdf.croqui_incluido ? '' : '<p class="aviso-laranja">O croqui do cadastro não estava guardado neste celular. Toque em Atualizar com internet e depois em "Gerar PDF de novo".</p>'}
+    <div class="acoes">
+      <button type="button" class="btn btn-verde btn-gigante" data-compartilhar="whatsapp">Enviar ao cliente (WhatsApp)</button>
+      <button type="button" class="btn btn-claro" data-compartilhar="email">Enviar por e-mail ou outro app</button>
+      <button type="button" class="btn btn-claro" data-abrir-pdf>Abrir PDF</button>
+      ${f.pdf_enviado ? '' : '<button type="button" class="btn btn-pequeno btn-claro" data-gerar-pdf>Gerar PDF de novo</button>'}
+    </div></section>`;
 }

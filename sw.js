@@ -1,6 +1,6 @@
 // Service worker: guarda o aplicativo no celular para abrir sem internet.
 // Ao publicar uma versão nova, mude VERSAO (o script de publicação faz isso sozinho).
-const VERSAO = '0.4.0-1a56a5ec';
+const VERSAO = '0.5.0-84dedd89';
 const CACHE = 'dream-tecnico-' + VERSAO;
 const ARQUIVOS = [
   './',
@@ -15,6 +15,8 @@ const ARQUIVOS = [
   'js/hash.js',
   'js/midia.js',
   'js/calculo.js',
+  'js/pdf.js',
+  'vendor/jspdf.umd.min.js',
   'painel.html',
   'js/painel.js',
   'icones/icone-192.png',

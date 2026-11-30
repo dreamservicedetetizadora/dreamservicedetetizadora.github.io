@@ -561,7 +561,9 @@ async function telaConfig() {
         </div>
         <button type="button" class="btn btn-verde" id="av-salvar">Salvar</button>
         <p class="suave">Uma FAES já assinada continua com a assinatura da época. A nova vale para as próximas.</p>
-      </section>`);
+      </section>
+      <div id="sec-empresa"></div>`);
+    desenharEmpresa();
     if (nova) $app.querySelector('#av-img-nova').src = URL.createObjectURL(nova.blob);
     const previa = () => { $app.querySelector('#av-previa').textContent = `${$app.querySelector('#av-nome').value.trim()} — Função: ${$app.querySelector('#av-funcao').value.trim()}`; };
     $app.querySelector('#av-nome').oninput = previa;
@@ -605,3 +607,68 @@ async function iniciarPainel() {
 }
 
 if (estado.sessao && estado.sessao.token) iniciarPainel(); else telaLogin();
+
+// ---------------------------------------------------------------------------
+// Configurações: dados da empresa (cabeçalho e rodapé da FAES), logomarca e mensagem ao cliente (Prompt 4)
+
+const CAMPOS_EMP = [
+  ['razao_social', 'Razão social', 'text'], ['nome_fantasia', 'Nome fantasia', 'text'], ['cnpj', 'CNPJ', 'text'],
+  ['endereco', 'Endereço (rua/avenida)', 'text'], ['numero', 'Número', 'text'], ['complemento', 'Complemento', 'text'],
+  ['bairro', 'Bairro', 'text'], ['municipio', 'Município', 'text'], ['uf', 'UF', 'text'], ['cep', 'CEP', 'text'],
+  ['telefone', 'Telefone', 'tel'], ['whatsapp', 'WhatsApp', 'tel'], ['email', 'E-mail', 'email'], ['site', 'Site', 'text'],
+  ['licenca_sanitaria', 'Licença Sanitária (nº)', 'text'], ['licenca_sanitaria_validade', 'Validade da Licença Sanitária', 'date'],
+  ['licenca_ambiental', 'Licença Ambiental (nº)', 'text'], ['licenca_ambiental_validade', 'Validade da Licença Ambiental', 'date'],
+  ['telefone_ceatox', 'Telefone do Centro de Informação Toxicológica (sai no rodapé da FAES)', 'tel']
+];
+
+function desenharEmpresa() {
+  const alvo = document.getElementById('sec-empresa');
+  if (!alvo) return;
+  const emp = estado.apoio.empresa || {};
+  const msg = (estado.apoio.textos && estado.apoio.textos.mensagem_cliente) || '';
+  alvo.innerHTML = `
+    <section class="bloco">
+      <h3>Dados da empresa (cabeçalho e rodapé da FAES)</h3>
+      <p class="suave">Preencha com os dados oficiais. Campo vazio não aparece no PDF.</p>
+      <div class="grade-2">${CAMPOS_EMP.map(([k, r, t]) => `<label class="campo"><span>${esc(r)}</span><input type="${t}" data-emp="${k}" value="${esc(emp[k] || '')}"></label>`).join('')}</div>
+      <button type="button" class="btn btn-verde" id="emp-salvar">Salvar dados da empresa</button>
+    </section>
+    <section class="bloco">
+      <h3>Logomarca (cabeçalho da FAES)</h3>
+      <div class="assinatura-cadastrada">${emp.logo_data_url ? `<img alt="Logomarca" src="${emp.logo_data_url}">` : '<p class="suave">Sem logomarca: o PDF usa o ícone provisório.</p>'}</div>
+      <label class="btn btn-claro arquivo">${emp.logo_data_url ? 'Trocar logomarca' : 'Enviar logomarca'} (PNG ou JPG)<input type="file" accept="image/png,image/jpeg" id="emp-logo" hidden></label>
+    </section>
+    <section class="bloco">
+      <h3>Mensagem enviada ao cliente com o PDF</h3>
+      <p class="suave">{cliente}, {numero} e {data} são trocados automaticamente.</p>
+      <label class="campo"><textarea rows="3" id="emp-msg">${esc(msg)}</textarea></label>
+      <button type="button" class="btn btn-verde" id="emp-msg-salvar">Salvar mensagem</button>
+    </section>`;
+  alvo.querySelector('#emp-salvar').onclick = async e => {
+    const dados = {};
+    alvo.querySelectorAll('[data-emp]').forEach(el => { dados[el.dataset.emp] = el.value.trim(); });
+    e.target.disabled = true;
+    try { Object.assign(estado.apoio.empresa, await api('config.empresa_salvar', dados)); avisar('Dados da empresa salvos. Saem nas próximas FAES.'); }
+    catch (err) { alert(err.message); }
+    e.target.disabled = false;
+  };
+  alvo.querySelector('#emp-logo').onchange = async e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) { alert('Imagem grande demais (máximo 2 MB).'); return; }
+    try {
+      avisar('Enviando a logomarca…', 15000);
+      const r = await api('config.logo_salvar', { base64: await blobParaBase64(file) });
+      estado.apoio.empresa.logo_data_url = r.logo_data_url;
+      avisar('Logomarca salva.'); desenharEmpresa();
+    } catch (err) { alert(err.message); }
+  };
+  alvo.querySelector('#emp-msg-salvar').onclick = async e => {
+    e.target.disabled = true;
+    try {
+      const r = await api('config.mensagem_salvar', { texto: alvo.querySelector('#emp-msg').value });
+      estado.apoio.textos.mensagem_cliente = r.texto; avisar('Mensagem salva.');
+    } catch (err) { alert(err.message); }
+    e.target.disabled = false;
+  };
+}

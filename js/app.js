@@ -5,7 +5,7 @@ import { chamarApi, ErroRede } from './api.js';
 import * as db from './db.js';
 import { telaFaes, iniciarFaes, faesDaOs, garantirNumeros, numerosRestantes, bloqueiosDaOs, descartarRascunhoAntigo } from './faes.js';
 
-const VERSAO_APP = '0.4.0';
+const VERSAO_APP = '0.5.0';
 const RECARREGAR_APOIO_MS = 6 * 60 * 60 * 1000; // produtos/frases/modelos: a cada 6 horas (ou no Atualizar)
 const FUSO = 'America/Sao_Paulo';
 const INTERVALO_SINC_MS = 60 * 1000;
@@ -134,6 +134,7 @@ async function enviarFila() {
     if (r.ok) {
       await db.filaRemover(item.id);
       aplicarRespostaPresenca(item, r.dados);
+      if (item.acao === 'faes.enviar_pdf') await marcarPdfEnviado(item.dados.faes_id, r.dados);
       continue;
     }
     const codigo = r.erro && r.erro.codigo;
@@ -157,6 +158,31 @@ function aplicarRespostaPresenca(item, dados) {
   db.kvGravar('servicos', estado.servicos);
 }
 
+/** PDF chegou ao escritório: não dá mais para gerar outro (o do Drive é o oficial). */
+async function marcarPdfEnviado(faesId, dados) {
+  const f = await db.faesObter(faesId);
+  if (f) { f.pdf_enviado = true; f.pdf_link = dados && dados.link; await db.faesGravar(f); }
+}
+
+/** Guarda no celular o croqui cadastrado de cada endereço das OS (para o PDF funcionar sem internet). */
+async function guardarCroquis() {
+  const vistos = new Set();
+  for (const os of estado.servicos.servicos) {
+    const l = os.local || {};
+    if (!l.croqui_hash || vistos.has(l.croqui_hash)) continue;
+    vistos.add(l.croqui_hash);
+    const id = 'croqui:' + l.croqui_hash;
+    if (await db.arquivoObter(id)) continue;
+    try {
+      const r = await chamarApi('locais_cliente.obter_croqui', { local_id: l.id }, estado.sessao.token, 60000);
+      if (!r.ok) continue;
+      const bytes = Uint8Array.from(atob(r.dados.base64), ch => ch.charCodeAt(0));
+      const tipo = bytes[0] === 0x89 ? 'image/png' : 'image/jpeg';
+      await db.arquivoGravar({ id, blob: new Blob([bytes], { type: tipo }), hash: l.croqui_hash, tipo: 'croqui' });
+    } catch (e) { if (!(e instanceof ErroRede)) console.warn('Croqui:', e.message); return; }
+  }
+}
+
 async function baixarServicos() {
   let r;
   try {
@@ -172,6 +198,7 @@ async function baixarServicos() {
   }
   estado.servicos = { ...r.dados, baixado_em: new Date().toISOString() };
   await db.kvGravar('servicos', estado.servicos);
+  await guardarCroquis();
   estado.ultimaFalhaRede = '';
 }
 
@@ -276,6 +303,7 @@ async function redesenhar() {
 function appFaes() {
   return {
     estado, $app, avisar, enfileirar, pegarLocalizacao, descricaoAparelho, registrarSaidaAutomatica,
+    atualizarItemFila: async item => { await db.filaAtualizar(item); await recarregarFila(); },
     sincronizar: () => sincronizar(),
     voltar: () => history.back()
   };
