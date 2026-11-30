@@ -628,6 +628,8 @@ function desenharEmpresa() {
   const emp = estado.apoio.empresa || {};
   const msg = (estado.apoio.textos && estado.apoio.textos.mensagem_cliente) || '';
   const cuidados = (estado.apoio.textos && estado.apoio.textos.cuidados_cliente) || '';
+  const ncs = (estado.apoio.textos && estado.apoio.textos.caixa_nao_conformidades) || '';
+  const semNc = (estado.apoio.textos && estado.apoio.textos.caixa_sem_nao_conformidade) || '';
   alvo.innerHTML = `
     <section class="bloco">
       <h3>Dados da empresa (cabeçalho e rodapé da FAES)</h3>
@@ -645,6 +647,13 @@ function desenharEmpresa() {
       <p class="suave">Sai em todas as FAES, depois do comprovante de execução. Um parágrafo por linha, no formato <b>TÍTULO — texto</b> (o título sai em negrito). Vale para as FAES começadas depois de salvar.</p>
       <label class="campo"><textarea rows="14" id="emp-cuidados">${esc(cuidados)}</textarea></label>
       <button type="button" class="btn btn-verde" id="emp-cuidados-salvar">Salvar cuidados</button>
+    </section>
+    <section class="bloco">
+      <h3>Caixa d'água e cisterna — não conformidades e ação corretiva</h3>
+      <p class="suave">Lista padrão do informativo pós-serviço. Uma por linha, no formato <b>NÃO CONFORMIDADE → AÇÃO CORRETIVA</b>. Na OS ou no celular, escolhe-se uma ou mais e o texto pode ser ajustado. <b>[data + 6 meses]</b> é preenchida sozinha.</p>
+      <label class="campo"><textarea rows="14" id="emp-ncs">${esc(ncs)}</textarea></label>
+      <label class="campo"><span>Texto quando nenhuma for marcada</span><input id="emp-semnc" value="${esc(semNc)}"></label>
+      <button type="button" class="btn btn-verde" id="emp-ncs-salvar">Salvar lista</button>
     </section>
     <section class="bloco">
       <h3>Mensagem enviada ao cliente com o PDF</h3>
@@ -670,6 +679,19 @@ function desenharEmpresa() {
       estado.apoio.empresa.logo_data_url = r.logo_data_url;
       avisar('Logomarca salva.'); desenharEmpresa();
     } catch (err) { alert(err.message); }
+  };
+  alvo.querySelector('#emp-ncs-salvar').onclick = async e => {
+    const linhas = alvo.querySelector('#emp-ncs').value.split('\n').map(l => l.trim()).filter(Boolean);
+    const ruins = linhas.filter(l => !l.includes('→'));
+    if (ruins.length) { alert('Cada linha precisa ter "→" separando a não conformidade da ação corretiva. Confira:\n\n' + ruins.join('\n')); return; }
+    e.target.disabled = true;
+    try {
+      const r1 = await api('config.texto_salvar', { chave: 'caixa_nao_conformidades', texto: linhas.join('\n') });
+      const r2 = await api('config.texto_salvar', { chave: 'caixa_sem_nao_conformidade', texto: alvo.querySelector('#emp-semnc').value });
+      estado.apoio.textos.caixa_nao_conformidades = r1.texto; estado.apoio.textos.caixa_sem_nao_conformidade = r2.texto;
+      avisar('Lista salva (' + linhas.length + ' itens).');
+    } catch (err) { alert(err.message); }
+    e.target.disabled = false;
   };
   alvo.querySelector('#emp-cuidados-salvar').onclick = async e => {
     e.target.disabled = true;
