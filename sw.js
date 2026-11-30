@@ -1,6 +1,6 @@
 // Service worker: guarda o aplicativo no celular para abrir sem internet.
 // Ao publicar uma versão nova, mude VERSAO (o script de publicação faz isso sozinho).
-const VERSAO = '0.6.1-c768243c';
+const VERSAO = '0.6.1-9c44b434';
 const CACHE = 'dream-tecnico-' + VERSAO;
 const ARQUIVOS = [
   './',

@@ -991,7 +991,10 @@ function avisosLicencas(emp) {
   const avisos = itens.map(([nome, v, alvara]) => {
     const n = dias(v);
     if (n > 90) return '';
-    const protocolo = alvara ? ` Protocolar a renovação até <b>${fmtData(menos(v, 60))}</b> (60 dias antes).` : '';
+    const limite = menos(v, 60);
+    const protocolo = !alvara ? '' : (limite < hojeIso
+      ? ` O prazo para protocolar a renovação (60 dias antes, ${fmtData(limite)}) já passou: <b>protocolar imediatamente</b>.`
+      : ` Protocolar a renovação até <b>${fmtData(limite)}</b> (60 dias antes).`);
     return n < 0 ? `<p class="erro">⚠ ${esc(nome)} <b>vencido</b> desde ${fmtData(v)}.${protocolo}</p>`
       : `<p class="aviso-laranja">⚠ ${esc(nome)} vence em <b>${n} dia(s)</b> (${fmtData(v)}).${protocolo}</p>`;
   }).join('');
