@@ -226,6 +226,17 @@ export function gerarPdfFaes({ jsPDF, c, hash, apoio, assinaturas = {}, imagens 
     { w: 0.5, texto: emp.telefone_ceatox || '', tam: 10, estilo: 'bold' }
   ], { minH: 8 });
 
+  // ---------- Cuidados antes, durante e depois (texto editável em Configurações, travado na FAES) ----------
+  const cuidados = String(c.cuidados_cliente || '').split('\n').map(x => x.trim()).filter(Boolean);
+  if (cuidados.length) {
+    espaco(3);
+    faixa('CUIDADOS ANTES, DURANTE E DEPOIS DO CONTROLE DE PRAGAS');
+    cuidados.forEach(par => {
+      const i = par.indexOf(' — ');
+      linha([i > 0 ? { w: 1, rotulo: par.slice(0, i), tamRotulo: 8, texto: par.slice(i + 3), tam: 8 } : { w: 1, texto: par, tam: 8 }]);
+    });
+  }
+
   // ---------- PÁGINA 2: observações, fotos e croqui ----------
   const fotos = (c.fotos || []).filter(f => imagens.fotos && imagens.fotos[f.id]);
   if (c.observacao_tecnico || fotos.length || (mapa && imagens.croqui)) {

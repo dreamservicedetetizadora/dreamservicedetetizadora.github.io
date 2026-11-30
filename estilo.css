@@ -239,6 +239,8 @@ details > summary { cursor: pointer; font-weight: 700; color: var(--azul); paddi
 .faes-completa { margin: 10px 0; }
 .campo textarea, .campo select { width: 100%; font: inherit; font-size: 17px; padding: 10px 12px; border: 2px solid var(--borda); border-radius: var(--raio); background: #fff; }
 
+.cuidado { margin: 4px 0; font-size: 15px; }
+
 /* --- Painel do escritório --- */
 body.painel main { max-width: 1040px; }
 .topo-painel { flex-wrap: wrap; }

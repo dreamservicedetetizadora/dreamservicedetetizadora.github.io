@@ -626,6 +626,7 @@ function desenharEmpresa() {
   if (!alvo) return;
   const emp = estado.apoio.empresa || {};
   const msg = (estado.apoio.textos && estado.apoio.textos.mensagem_cliente) || '';
+  const cuidados = (estado.apoio.textos && estado.apoio.textos.cuidados_cliente) || '';
   alvo.innerHTML = `
     <section class="bloco">
       <h3>Dados da empresa (cabeçalho e rodapé da FAES)</h3>
@@ -637,6 +638,12 @@ function desenharEmpresa() {
       <h3>Logomarca (cabeçalho da FAES)</h3>
       <div class="assinatura-cadastrada">${emp.logo_data_url ? `<img alt="Logomarca" src="${emp.logo_data_url}">` : '<p class="suave">Sem logomarca: o PDF usa o ícone provisório.</p>'}</div>
       <label class="btn btn-claro arquivo">${emp.logo_data_url ? 'Trocar logomarca' : 'Enviar logomarca'} (PNG ou JPG)<input type="file" accept="image/png,image/jpeg" id="emp-logo" hidden></label>
+    </section>
+    <section class="bloco">
+      <h3>Cuidados antes, durante e depois do controle de pragas</h3>
+      <p class="suave">Sai em todas as FAES, depois do comprovante de execução. Um parágrafo por linha, no formato <b>TÍTULO — texto</b> (o título sai em negrito). Vale para as FAES começadas depois de salvar.</p>
+      <label class="campo"><textarea rows="14" id="emp-cuidados">${esc(cuidados)}</textarea></label>
+      <button type="button" class="btn btn-verde" id="emp-cuidados-salvar">Salvar cuidados</button>
     </section>
     <section class="bloco">
       <h3>Mensagem enviada ao cliente com o PDF</h3>
@@ -662,6 +669,14 @@ function desenharEmpresa() {
       estado.apoio.empresa.logo_data_url = r.logo_data_url;
       avisar('Logomarca salva.'); desenharEmpresa();
     } catch (err) { alert(err.message); }
+  };
+  alvo.querySelector('#emp-cuidados-salvar').onclick = async e => {
+    e.target.disabled = true;
+    try {
+      const r = await api('config.texto_salvar', { chave: 'faes_cuidados_cliente', texto: alvo.querySelector('#emp-cuidados').value });
+      estado.apoio.textos.cuidados_cliente = r.texto; avisar('Cuidados salvos. Valem para as próximas FAES.');
+    } catch (err) { alert(err.message); }
+    e.target.disabled = false;
   };
   alvo.querySelector('#emp-msg-salvar').onclick = async e => {
     e.target.disabled = true;

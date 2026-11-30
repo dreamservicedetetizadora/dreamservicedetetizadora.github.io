@@ -136,7 +136,9 @@ export async function iniciarFaes(app, os) {
       produtos: (p.produtos_previstos || []).map(x => novoProduto(catalogo[x.produto_id], x)),
       mapeamento_iscas: p.mapeamento_iscas || '',
       croqui_cadastro: l.croqui_hash ? { id: l.croqui_arquivo_id, hash: l.croqui_hash, atualizado_em: l.croqui_atualizado_em } : null,
-      data_execucao: hoje(), controlador: { nome: u.nome || '' }, observacao_tecnico: '', cliente_nome_legivel: ''
+      data_execucao: hoje(), controlador: { nome: u.nome || '' }, observacao_tecnico: '', cliente_nome_legivel: '',
+      // cuidados antes/durante/depois em vigor quando a FAES começou (o cliente declara que recebeu)
+      cuidados_cliente: (apoio.textos && apoio.textos.cuidados_cliente) || ''
     },
     fotos: [], mapeamento: null, assinaturas: {}
   };
@@ -180,6 +182,7 @@ function montarConteudo(f) {
     mapeamento_iscas: s(d.mapeamento_iscas), mapeamento_arquivo: mapa,
     data_execucao: s(d.data_execucao), controlador: { nome: s(d.controlador.nome) },
     observacao_tecnico: s(d.observacao_tecnico),
+    cuidados_cliente: s(d.cuidados_cliente),
     fotos: f.fotos.map(x => ({ id: x.id, momento: x.momento, legenda: s(x.legenda), tirada_em: x.tirada_em, latitude: s(x.latitude), longitude: s(x.longitude), hash: x.hash })),
     assinaturas: ['controlador'].filter(p => f.assinaturas[p]).map(p => {
       const a = f.assinaturas[p];
@@ -640,6 +643,7 @@ async function htmlRevisao(c, apoio) {
       <h3>7. Comprovante de execução</h3>
       ${linha('Data de execução', fmtData(c.data_execucao))}${linha('Controlador de pragas', c.controlador.nome)}
       ${c.cliente_nome_legivel ? linha('Cliente (nome legível)', c.cliente_nome_legivel) : ''}
+      ${c.cuidados_cliente ? `<h3>Cuidados antes, durante e depois do controle de pragas</h3>${c.cuidados_cliente.split('\n').filter(Boolean).map(l => `<p class="cuidado">${esc(l)}</p>`).join('')}` : ''}
       ${c.observacao_tecnico ? `<h3>Observações do técnico</h3>${texto('Observação', c.observacao_tecnico)}` : ''}
       ${linha('Fotos anexadas', String(c.fotos.length))}
     </div>`;
